@@ -31,7 +31,9 @@ yarn-error.*
 *.pem
 
 # local env files
+.env
 .env*.local
+.env.production
 
 # typescript
 *.tsbuildinfo
@@ -41,3 +43,18 @@ app-example
 # generated native folders
 /ios
 /android
+
+# Firebase credentials (never commit these)
+google-services.json
+GoogleService-Info.plist
+firebase-adminsdk*.json
+
+# Test files
+test-firebase.js
+
+# Large binary / generated files
+*.apk
+*.aab
+*.ipa
+*.zip
+*.tar.gz
