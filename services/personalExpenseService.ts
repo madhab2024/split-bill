@@ -38,7 +38,7 @@ export const personalExpenseService = {
         await deleteDoc(doc(db, PERSONAL_EXPENSES_COLLECTION, id));
     },
 
-    subscribeToUserExpenses: (userId: string, callback: (expenses: PersonalExpense[]) => void) => {
+    subscribeToUserExpenses: (userId: string, callback: (expenses: PersonalExpense[]) => void, onError?: (err: any) => void) => {
         const q = query(
             collection(db, PERSONAL_EXPENSES_COLLECTION),
             where('userId', '==', userId)
@@ -60,8 +60,8 @@ export const personalExpenseService = {
             callback(sorted);
         }, (error) => {
             console.error("Personal Expenses Sync Error:", error);
-            // Ensure the UI stop loading even on error
-            callback([]);
+            if (onError) onError(error);
+            else callback([]);
         });
     }
 };

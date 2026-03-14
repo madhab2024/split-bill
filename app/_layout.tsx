@@ -21,11 +21,11 @@ export default function RootLayout() {
       <AuthProvider>
         <ToastProvider>
           <ThemeProvider value={colorScheme === 'dark' ? DarkTheme : DefaultTheme}>
-            <NotificationManager />
             <Stack>
               <Stack.Screen name="(tabs)" options={{ headerShown: false }} />
               <Stack.Screen name="modal" options={{ presentation: 'modal', title: 'Modal' }} />
             </Stack>
+            <NotificationManager />
             <StatusBar style="auto" />
           </ThemeProvider>
         </ToastProvider>

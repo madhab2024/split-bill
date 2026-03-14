@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import {
   StyleSheet,
   TextInput,
@@ -12,8 +12,15 @@ import {
   Dimensions,
   Image,
   ActivityIndicator,
-  Share
+  Share,
+  LayoutAnimation,
+  UIManager,
 } from 'react-native';
+
+// Enable LayoutAnimation on Android
+if (Platform.OS === 'android' && UIManager.setLayoutAnimationEnabledExperimental) {
+  UIManager.setLayoutAnimationEnabledExperimental(true);
+}
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as Linking from 'expo-linking';
 import * as ImagePicker from 'expo-image-picker';
@@ -21,6 +28,8 @@ import { cloudinaryService } from '@/services/cloudinaryService';
 import { ThemedText } from '@/components/themed-text';
 import { ThemedView } from '@/components/themed-view';
 import { IconSymbol } from '@/components/ui/icon-symbol';
+import { AnimatedExpandable } from '@/components/ui/animated-expandable';
+import { AnimatedCheckbox, AnimatedRadio } from '@/components/ui/animated-checkbox';
 import * as Haptics from 'expo-haptics';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Colors, Shadows } from '@/constants/theme';
@@ -95,13 +104,15 @@ export default function HomeScreen() {
     id: string;
     amount: string;
     subject: string;
-    splitType: 'FULL' | 'SPLIT' | 'EQUAL';
-    singleOwerId?: string;
-    splits: { [userId: string]: string }; // Percentage as string for input
+    splitType: 'SELECTED' | 'SPLIT' | 'EQUAL';
+    singleOwerId?: string;      // For SELECTED mode
+    selectedOwerIds: string[];  // For EQUAL mode (checked members)
+    includeMe: boolean;         // For EQUAL mode: whether my share is part of the divisor
+    splits: { [userId: string]: string }; // For SPLIT % mode
   }
 
   const [billItems, setBillItems] = useState<BillItem[]>([
-    { id: '1', amount: '', subject: '', splitType: 'FULL', splits: {} }
+    { id: '1', amount: '', subject: '', splitType: 'SELECTED', selectedOwerIds: [], includeMe: true, splits: {} }
   ]);
   const [editingBillId, setEditingBillId] = useState<string | null>(null);
   const [isSubmittingExpense, setIsSubmittingExpense] = useState(false);
@@ -110,6 +121,7 @@ export default function HomeScreen() {
 
   const colorScheme = useColorScheme();
   const isDark = colorScheme === 'dark';
+  // Fix #1: default to 'login' for returning users, 'signup' for new devices
   const [onboardingMode, setOnboardingMode] = useState<'signup' | 'login'>('signup');
   const [isTransferAdminModalVisible, setIsTransferAdminModalVisible] = useState(false);
   const [selectedNewAdminId, setSelectedNewAdminId] = useState<string | null>(null);
@@ -121,17 +133,26 @@ export default function HomeScreen() {
   const [isSendingHelp, setIsSendingHelp] = useState(false);
   const [isUpdatingGroup, setIsUpdatingGroup] = useState(false);
   const [isExitingGroup, setIsExitingGroup] = useState(false);
+  const [payingMemberId, setPayingMemberId] = useState<string | null>(null);
 
-  // 1. Initial Identity Check
+  // 1. Initial Identity Check & Tab Focus Reset
   useFocusEffect(
     React.useCallback(() => {
+      // Ensure we always land on the groups list when focusing this tab
+      setActiveGroupId(null);
+
       if (!isAuthLoading) {
         if (!currentUser) {
+          // Fix #1: check if this device has ever logged in before
+          AsyncStorage.getItem('@has_logged_in_before').then(val => {
+            setOnboardingMode(val === 'true' ? 'login' : 'signup');
+          });
           setIsOnboardingVisible(true);
-          setIsLoading(false); // Make sure we aren't stuck in loading state for onboarding
+          setIsLoading(false);
         } else {
           setIsOnboardingVisible(false);
-          // Auto-sync contacts in background when home screen is focused
+          // Mark that this device has logged in before
+          AsyncStorage.setItem('@has_logged_in_before', 'true');
           handleSyncContacts(true);
         }
       }
@@ -223,6 +244,15 @@ export default function HomeScreen() {
   };
 
   const [expenses, setExpenses] = useState<ExpenseSchema[]>([]);
+  const [expandedExpenseKey, setExpandedExpenseKey] = useState<string | null>(null);
+
+  // Issue #6: group date/month filter
+  const [groupFilterMode, setGroupFilterMode] = useState<'smart' | 'all'>('smart');
+  const [groupFilterMonth, setGroupFilterMonth] = useState<number>(new Date().getMonth());
+  const [groupFilterYear] = useState<number>(new Date().getFullYear());
+
+  const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
 
   const startEditExpense = (expense: ExpenseSchema) => {
     setEditingBillId(expense.id);
@@ -230,8 +260,10 @@ export default function HomeScreen() {
       id: '1',
       amount: expense.amount,
       subject: expense.subject,
-      splitType: 'FULL', // Only support simple edits for now
+      splitType: 'SELECTED',
       singleOwerId: expense.owedById,
+      selectedOwerIds: [],
+      includeMe: true,
       splits: {}
     }]);
     setIsExpenseModalVisible(true);
@@ -314,7 +346,10 @@ export default function HomeScreen() {
       id: Math.random().toString(),
       amount: '',
       subject: '',
-      splitType: 'FULL',
+      splitType: 'SELECTED',
+      singleOwerId: undefined,
+      selectedOwerIds: [],
+      includeMe: true,
       splits: {}
     }]);
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
@@ -622,8 +657,12 @@ export default function HomeScreen() {
         showToast(`Please fill subject and amount for "${item.subject || 'item'}"`, 'error');
         return;
       }
-      if (item.splitType === 'FULL' && !item.singleOwerId) {
+      if (item.splitType === 'SELECTED' && !item.singleOwerId) {
         showToast(`Please select who owes for "${item.subject}"`, 'error');
+        return;
+      }
+      if (item.splitType === 'EQUAL' && item.selectedOwerIds.length === 0) {
+        showToast(`Please select members to split with for "${item.subject}"`, 'error');
         return;
       }
       if (item.splitType === 'SPLIT') {
@@ -649,7 +688,8 @@ export default function HomeScreen() {
           let totalOwedByOthers = 0;
 
           // 1. Calculate and send expenses to others
-          if (item.splitType === 'FULL') {
+          if (item.splitType === 'SELECTED') {
+            // Single person owes the full amount
             const ower = activeGroup.members.find(m => m.id === item.singleOwerId);
             if (ower && ower.id !== currentUser.id) {
               totalOwedByOthers = itemAmount;
@@ -686,8 +726,11 @@ export default function HomeScreen() {
               }
             }
           } else if (item.splitType === 'EQUAL') {
-            const shareAmount = parseFloat((itemAmount / activeGroup.members.length).toFixed(2));
-            for (const member of activeGroup.members) {
+            // Split equally among selected members, optionally including self
+            const selectedMembers = activeGroup.members.filter(m => item.selectedOwerIds.includes(m.id));
+            const divisor = item.includeMe ? selectedMembers.length + 1 : selectedMembers.length;
+            const shareAmount = parseFloat((itemAmount / Math.max(divisor, 1)).toFixed(2));
+            for (const member of selectedMembers) {
               if (member.id === currentUser.id) continue;
               totalOwedByOthers += shareAmount;
               await expenseService.addExpense(
@@ -729,7 +772,7 @@ export default function HomeScreen() {
         }
       }
 
-      setBillItems([{ id: '1', amount: '', subject: '', splitType: 'FULL', splits: {} }]);
+      setBillItems([{ id: '1', amount: '', subject: '', splitType: 'SELECTED', singleOwerId: undefined, selectedOwerIds: [], includeMe: true, splits: {} }]);
       setEditingBillId(null);
       setIsExpenseModalVisible(false);
       setIsSubmittingExpense(false);
@@ -743,9 +786,12 @@ export default function HomeScreen() {
 
   const handleMemberPay = async (memberId: string, memberName: string, amount: number) => {
     if (amount >= 0) return; // Only pay if you owe
+    if (payingMemberId) return; // Prevent double tap
     const absAmount = Math.abs(amount);
 
     try {
+      setPayingMemberId(memberId);
+
       // 1. Fetch member profile to get UPI ID
       const results = await authService.searchUsers(memberId);
       const member = results.find(u => u.id === memberId);
@@ -770,6 +816,8 @@ export default function HomeScreen() {
       }
     } catch (e) {
       showToast('Failed to start payment', 'error');
+    } finally {
+      setPayingMemberId(null);
     }
   };
 
@@ -1413,635 +1461,852 @@ export default function HomeScreen() {
 
   return (
     <SafeAreaView style={[styles.safeArea, { backgroundColor: isDark ? '#0A0F1F' : '#FFF' }]}>
-      <View style={[styles.activeHeader, { backgroundColor: isDark ? '#0A0F1F' : '#F0F2F5', borderBottomLeftRadius: 24, borderBottomRightRadius: 24 }]}>
-        <TouchableOpacity
-          onPress={() => setActiveGroupId(null)}
-          style={[styles.backBtn, { backgroundColor: isDark ? 'rgba(255,255,255,0.1)' : 'rgba(0,0,0,0.05)' }]}
-        >
-          <IconSymbol name="chevron.left" size={20} color={isDark ? '#fff' : '#000'} />
-        </TouchableOpacity>
-        <TouchableOpacity
-          onPress={() => {
-            setEditGroupName(activeGroup.name);
-            setEditGroupDescription(activeGroup.description || '');
-            setCanMembersInvite(activeGroup.canMembersInvite || false);
-            setIsGroupInfoVisible(true);
-          }}
-          style={{ flex: 1, marginLeft: 15 }}
-        >
-          <View>
-            <ThemedText style={[styles.groupNameText, { color: isDark ? '#FFF' : '#0A0F1F' }]}>{activeGroup.name}</ThemedText>
-            <ThemedText style={[styles.groupMetaText, { color: isDark ? 'rgba(255,255,255,0.6)' : 'rgba(0,0,0,0.5)' }]}>{activeGroup.members?.length} Members • Tap for info</ThemedText>
-          </View>
-        </TouchableOpacity>
-        <View style={{ flexDirection: 'row' }}>
-          {!isExited && (
-            <>
-              {(activeGroup.createdBy === currentUser?.id || activeGroup.canMembersInvite) && (
-                <TouchableOpacity onPress={() => setIsInviteSearchVisible(true)} style={styles.shareBtn}>
-                  <IconSymbol name="person.badge.plus.fill" size={24} color="#007AFF" />
-                </TouchableOpacity>
-              )}
-              <TouchableOpacity onPress={shareInvite} style={styles.shareBtn}>
-                <IconSymbol name="link" size={22} color="#007AFF" />
-              </TouchableOpacity>
-            </>
-          )}
-        </View>
-      </View>
-
-      <ScrollView contentContainerStyle={styles.activeScrollContent} showsVerticalScrollIndicator={false}>
-        {isExited && (
-          <View style={[styles.statusBadge, { alignSelf: 'center', backgroundColor: '#8E8E9320', paddingHorizontal: 20, paddingVertical: 10, borderRadius: 12, marginBottom: 20 }]}>
-            <ThemedText style={{ color: '#8E8E93', fontWeight: '700', fontSize: 13 }}>READ ONLY HISTORY</ThemedText>
-          </View>
-        )}
-        {/* Balance Cards */}
-        <View style={styles.balanceRow}>
-          <View style={[styles.balanceCard, { backgroundColor: '#1B5E20' }]}>
-            <ThemedText style={[styles.balanceLabel, { color: '#FFF' }]}>To Receive</ThemedText>
-            <ThemedText style={[styles.balanceValue, { color: '#FFF' }]}>₹{toReceive.toFixed(0)}</ThemedText>
-          </View>
-          <View style={[styles.balanceCard, { backgroundColor: '#B71C1C' }]}>
-            <ThemedText style={[styles.balanceLabel, { color: '#FFF' }]}>To Pay</ThemedText>
-            <ThemedText style={[styles.balanceValue, { color: '#FFF' }]}>₹{toPay.toFixed(0)}</ThemedText>
-          </View>
-        </View>
-
-        {/* Add Entry Button */}
-        {!isExited && (
+      {/* Fix #2: KeyboardAvoidingView so inputs don't hide behind keyboard in APK builds */}
+      <KeyboardAvoidingView
+        style={{ flex: 1 }}
+        behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+        keyboardVerticalOffset={Platform.OS === 'android' ? 0 : 0}
+      >
+        <View style={[styles.activeHeader, { backgroundColor: isDark ? '#0A0F1F' : '#F0F2F5', borderBottomLeftRadius: 24, borderBottomRightRadius: 24 }]}>
           <TouchableOpacity
-            style={styles.addEntryBtn}
-            onPress={() => setIsExpenseModalVisible(true)}
+            onPress={() => setActiveGroupId(null)}
+            style={[styles.backBtn, { backgroundColor: isDark ? 'rgba(255,255,255,0.1)' : 'rgba(0,0,0,0.05)' }]}
           >
-            <IconSymbol name="plus.circle.fill" size={24} color="#FFF" />
-            <ThemedText style={styles.addEntryText}>Add New Bill</ThemedText>
+            <IconSymbol name="chevron.left" size={20} color={isDark ? '#fff' : '#000'} />
           </TouchableOpacity>
-        )}
-
-        <View style={styles.sectionHeader}>
-          <ThemedText style={styles.sectionTitle}>Net Balances</ThemedText>
-        </View>
-
-        {(() => {
-          const balances = expenseService.getMemberBalances(expenses, currentUser.id);
-          const balanceItems = Object.entries(balances).filter(([id, data]) => Math.abs(data.amount) > 0.1);
-
-          if (balanceItems.length === 0) {
-            return (
-              <View style={[styles.expenseItem, { backgroundColor: 'transparent', justifyContent: 'center', height: 60 }]}>
-                <ThemedText style={{ opacity: 0.4, fontSize: 13 }}>Everything is settled! ✌️</ThemedText>
-              </View>
-            );
-          }
-
-          return balanceItems.map(([id, data]) => (
-            <View key={id} style={[styles.expenseItem, { backgroundColor: isDark ? '#1C1C1E' : '#FFF', marginBottom: 12 }]}>
-              <UserAvatar userId={id} name={data.name} size={44} radius={14} />
-              <View style={{ flex: 1, marginLeft: 12 }}>
-                <ThemedText style={styles.expenseSubject}>{data.name}</ThemedText>
-                <ThemedText style={[styles.expenseInfo, { color: data.amount > 0 ? '#4CD964' : '#FF3B30' }]}>
-                  {data.amount > 0 ? 'owes you' : 'you owe'}
-                </ThemedText>
-              </View>
-              <View style={{ alignItems: 'flex-end' }}>
-                <ThemedText style={[styles.expenseAmount, { color: data.amount > 0 ? '#4CD964' : '#FF3B30', fontSize: 16 }]}>
-                  ₹{Math.abs(data.amount).toFixed(0)}
-                </ThemedText>
-                {data.amount < 0 && (
-                  <TouchableOpacity
-                    onPress={() => handleMemberPay(id, data.name, data.amount)}
-                    style={{ marginTop: 4, paddingHorizontal: 12, paddingVertical: 4, backgroundColor: '#007AFF', borderRadius: 8 }}
-                  >
-                    <ThemedText style={{ color: '#FFF', fontSize: 11, fontWeight: '700' }}>PAY NOW</ThemedText>
+          <TouchableOpacity
+            onPress={() => {
+              setEditGroupName(activeGroup.name);
+              setEditGroupDescription(activeGroup.description || '');
+              setCanMembersInvite(activeGroup.canMembersInvite || false);
+              setIsGroupInfoVisible(true);
+            }}
+            style={{ flex: 1, marginLeft: 15 }}
+          >
+            <View>
+              <ThemedText style={[styles.groupNameText, { color: isDark ? '#FFF' : '#0A0F1F' }]}>{activeGroup.name}</ThemedText>
+              <ThemedText style={[styles.groupMetaText, { color: isDark ? 'rgba(255,255,255,0.6)' : 'rgba(0,0,0,0.5)' }]}>{activeGroup.members?.length} Members • Tap for info</ThemedText>
+            </View>
+          </TouchableOpacity>
+          <View style={{ flexDirection: 'row' }}>
+            {!isExited && (
+              <>
+                {(activeGroup.createdBy === currentUser?.id || activeGroup.canMembersInvite) && (
+                  <TouchableOpacity onPress={() => setIsInviteSearchVisible(true)} style={styles.shareBtn}>
+                    <IconSymbol name="person.badge.plus.fill" size={24} color="#007AFF" />
                   </TouchableOpacity>
                 )}
-              </View>
-            </View>
-          ));
-        })()}
-
-        <View style={styles.sectionHeader}>
-          <ThemedText style={styles.sectionTitle}>Transactions</ThemedText>
+                <TouchableOpacity onPress={shareInvite} style={styles.shareBtn}>
+                  <IconSymbol name="link" size={22} color="#007AFF" />
+                </TouchableOpacity>
+              </>
+            )}
+          </View>
         </View>
 
-        {(() => {
-          const groups: { [date: string]: ExpenseSchema[] } = {};
+        <ScrollView contentContainerStyle={styles.activeScrollContent} showsVerticalScrollIndicator={false}>
+          {isExited && (
+            <View style={[styles.statusBadge, { alignSelf: 'center', backgroundColor: '#8E8E9320', paddingHorizontal: 20, paddingVertical: 10, borderRadius: 12, marginBottom: 20 }]}>
+              <ThemedText style={{ color: '#8E8E93', fontWeight: '700', fontSize: 13 }}>READ ONLY HISTORY</ThemedText>
+            </View>
+          )}
+          {/* Balance Cards */}
+          <View style={styles.balanceRow}>
+            <View style={[styles.balanceCard, { backgroundColor: '#1B5E20' }]}>
+              <ThemedText style={[styles.balanceLabel, { color: '#FFF' }]}>To Receive</ThemedText>
+              <ThemedText style={[styles.balanceValue, { color: '#FFF' }]}>₹{toReceive.toFixed(0)}</ThemedText>
+            </View>
+            <View style={[styles.balanceCard, { backgroundColor: '#B71C1C' }]}>
+              <ThemedText style={[styles.balanceLabel, { color: '#FFF' }]}>To Pay</ThemedText>
+              <ThemedText style={[styles.balanceValue, { color: '#FFF' }]}>₹{toPay.toFixed(0)}</ThemedText>
+            </View>
+          </View>
 
-          expenses.forEach(exp => {
-            const date = exp.createdAt?.toDate();
-            if (!date) return;
+          {/* Add Entry Button */}
+          {!isExited && (
+            <TouchableOpacity
+              style={styles.addEntryBtn}
+              onPress={() => setIsExpenseModalVisible(true)}
+            >
+              <IconSymbol name="plus.circle.fill" size={24} color="#FFF" />
+              <ThemedText style={styles.addEntryText}>Add New Bill</ThemedText>
+            </TouchableOpacity>
+          )}
 
-            const dateStr = date.toLocaleDateString('en-US', {
-              day: 'numeric',
-              month: 'short',
-              year: 'numeric'
+          <View style={styles.sectionHeader}>
+            <ThemedText style={styles.sectionTitle}>Net Balances</ThemedText>
+          </View>
+
+          {(() => {
+            const balances = expenseService.getMemberBalances(expenses, currentUser.id);
+            const balanceItems = Object.entries(balances).filter(([id, data]) => Math.abs(data.amount) > 0.1);
+
+            if (balanceItems.length === 0) {
+              return (
+                <View style={[styles.expenseItem, { backgroundColor: 'transparent', justifyContent: 'center', height: 60 }]}>
+                  <ThemedText style={{ opacity: 0.4, fontSize: 13 }}>Everything is settled! ✌️</ThemedText>
+                </View>
+              );
+            }
+
+            return balanceItems.map(([id, data]) => (
+              <View key={id} style={[styles.expenseItem, { backgroundColor: isDark ? '#1C1C1E' : '#FFF', marginBottom: 12 }]}>
+                <UserAvatar userId={id} name={data.name} size={44} radius={14} />
+                <View style={{ flex: 1, marginLeft: 12 }}>
+                  <ThemedText style={styles.expenseSubject}>{data.name}</ThemedText>
+                  <ThemedText style={[styles.expenseInfo, { color: data.amount > 0 ? '#4CD964' : '#FF3B30' }]}>
+                    {data.amount > 0 ? 'owes you' : 'you owe'}
+                  </ThemedText>
+                </View>
+                <View style={{ alignItems: 'flex-end' }}>
+                  <ThemedText style={[styles.expenseAmount, { color: data.amount > 0 ? '#4CD964' : '#FF3B30', fontSize: 16 }]}>
+                    ₹{Math.abs(data.amount).toFixed(0)}
+                  </ThemedText>
+                  {data.amount < 0 && (
+                    <TouchableOpacity
+                      onPress={() => handleMemberPay(id, data.name, data.amount)}
+                      disabled={!!payingMemberId}
+                      style={{
+                        marginTop: 4,
+                        paddingHorizontal: 12,
+                        paddingVertical: 6,
+                        backgroundColor: payingMemberId === id ? '#005FCC' : '#007AFF',
+                        borderRadius: 8,
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        gap: 5,
+                        minWidth: 74,
+                        justifyContent: 'center',
+                        opacity: payingMemberId && payingMemberId !== id ? 0.5 : 1,
+                      }}
+                    >
+                      {payingMemberId === id ? (
+                        <ActivityIndicator size="small" color="#FFF" style={{ transform: [{ scale: 0.75 }] }} />
+                      ) : null}
+                      <ThemedText style={{ color: '#FFF', fontSize: 11, fontWeight: '700' }}>
+                        {payingMemberId === id ? 'Opening...' : 'PAY NOW'}
+                      </ThemedText>
+                    </TouchableOpacity>
+                  )}
+                </View>
+              </View>
+            ));
+          })()}
+
+          {/* ── TRANSACTIONS ── */}
+          <View style={[styles.sectionHeader, { marginTop: 24 }]}>
+            <ThemedText style={styles.sectionTitle}>Transactions</ThemedText>
+            <TouchableOpacity
+              onPress={() => setGroupFilterMode(m => m === 'all' ? 'smart' : 'all')}
+              style={{ paddingHorizontal: 12, paddingVertical: 6, backgroundColor: groupFilterMode === 'all' ? '#007AFF' : (isDark ? '#2C2C2E' : '#F2F2F7'), borderRadius: 10 }}
+            >
+              <ThemedText style={{ fontSize: 12, fontWeight: '700', color: groupFilterMode === 'all' ? '#FFF' : (isDark ? '#AAA' : '#555') }}>
+                {groupFilterMode === 'all' ? 'All Time' : 'This Month'}
+              </ThemedText>
+            </TouchableOpacity>
+          </View>
+
+          {/* Month picker row */}
+          {groupFilterMode === 'smart' && (
+            <View style={{ marginBottom: 16 }}>
+              <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 8, paddingHorizontal: 2 }}>
+                {MONTHS.map((m, idx) => (
+                  <TouchableOpacity
+                    key={m}
+                    onPress={() => { setGroupFilterMonth(idx); Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light); }}
+                    style={[{
+                      paddingHorizontal: 14, paddingVertical: 8, borderRadius: 12,
+                      backgroundColor: groupFilterMonth === idx ? '#007AFF' : (isDark ? '#2C2C2E' : '#F2F2F7')
+                    }]}
+                  >
+                    <ThemedText style={{ fontSize: 13, fontWeight: '700', color: groupFilterMonth === idx ? '#FFF' : (isDark ? '#AAA' : '#555') }}>{m}</ThemedText>
+                  </TouchableOpacity>
+                ))}
+              </ScrollView>
+            </View>
+          )}
+
+          {(() => {
+            // Apply date filter
+            const visibleExpenses = groupFilterMode === 'all'
+              ? expenses
+              : expenses.filter(e => {
+                const d = e.createdAt?.toDate();
+                return d && d.getMonth() === groupFilterMonth && d.getFullYear() === groupFilterYear;
+              });
+
+            // Group by subject + paidBy + 5-min bucket to merge "Split All" rows into 1 card.
+            // serverTimestamp() gives each row a slightly different second, so we bucket
+            // to a 5-minute window (seconds / 300) so same-transaction rows always merge.
+            const billGroups: Record<string, { key: string; subject: string; paidById: string; paidByName: string; totalAmount: number; originalTotal: number; myShareAmount: number; rows: ExpenseSchema[] }> = {};
+            visibleExpenses.forEach(exp => {
+              // Strip split-specific suffixes to get the base subject for grouping
+              const baseSubject = exp.subject
+                .split('(')[0]             // remove "(X%)" or "(Split All)"
+                .replace('Split All', '')
+                .replace('Lent for:', '')
+                .replace('My share:', '')
+                .trim() || exp.subject;
+
+              // Round to nearest 5-minute window so rows added within the same action merge
+              const timeBucket = Math.floor((exp.createdAt?.seconds || 0) / 300);
+              const key = `${exp.paidById}__${baseSubject}__${timeBucket}`;
+
+              if (!billGroups[key]) {
+                billGroups[key] = {
+                  key,
+                  subject: baseSubject,
+                  paidById: exp.paidById,
+                  paidByName: exp.paidByName,
+                  totalAmount: 0,
+                  originalTotal: 0,
+                  myShareAmount: 0,
+                  rows: []
+                };
+              }
+              billGroups[key].totalAmount += parseFloat(exp.amount);
+              billGroups[key].rows.push(exp);
             });
 
-            if (!groups[dateStr]) groups[dateStr] = [];
-            groups[dateStr].push(exp);
-          });
+            // Calculate original full bill amount and personal share
+            Object.values(billGroups).forEach(bg => {
+              let originalTotal = bg.totalAmount; // fallback to sum for manual/FULL
 
-          const groupedList = Object.entries(groups).sort((a, b) => {
-            return new Date(b[0]).getTime() - new Date(a[0]).getTime();
-          });
+              if (bg.rows.length > 0) {
+                const sample = bg.rows[0];
+                if (sample.subject.includes('(Split All)')) {
+                  // original = individual share * (all other people + payer)
+                  originalTotal = parseFloat(sample.amount) * (bg.rows.length + 1);
+                } else {
+                  const match = sample.subject.match(/\((\d+(\.\d+)?)%\)/);
+                  if (match && match[1]) {
+                    const pct = parseFloat(match[1]);
+                    if (pct > 0) {
+                      originalTotal = parseFloat(sample.amount) / (pct / 100);
+                    }
+                  }
+                }
+              }
+              bg.originalTotal = originalTotal;
 
-          if (groupedList.length === 0) {
-            return (
-              <View style={styles.noTransactions}>
-                <ThemedText style={{ opacity: 0.3 }}>No transactions yet.</ThemedText>
+              // If I didn't pay this bill, my obligation is ONLY my specific row(s)
+              bg.myShareAmount = bg.rows
+                .filter(r => r.owedById === currentUser!.id)
+                .reduce((sum, r) => sum + parseFloat(r.amount), 0);
+            });
+
+            const sortedGroups = Object.values(billGroups).sort((a, b) => {
+              const tA = a.rows[0]?.createdAt?.toMillis() || 0;
+              const tB = b.rows[0]?.createdAt?.toMillis() || 0;
+              return tB - tA;
+            });
+
+            // Group by date
+            const byDate: Record<string, typeof sortedGroups> = {};
+            sortedGroups.forEach(bg => {
+              const d = bg.rows[0]?.createdAt?.toDate();
+              if (!d) return;
+              const label = d.toLocaleDateString('en-US', { day: 'numeric', month: 'short', year: 'numeric' });
+              if (!byDate[label]) byDate[label] = [];
+              byDate[label].push(bg);
+            });
+
+            if (sortedGroups.length === 0) {
+              return (
+                <View style={styles.noTransactions}>
+                  <ThemedText style={{ opacity: 0.3 }}>No transactions {groupFilterMode === 'smart' ? 'this month' : 'yet'}.</ThemedText>
+                </View>
+              );
+            }
+
+            return Object.entries(byDate).map(([dateTitle, dayGroups]) => (
+              <View key={dateTitle}>
+                <View style={styles.dateLabelContainer}>
+                  <ThemedText style={styles.dateLabel}>{dateTitle}</ThemedText>
+                </View>
+                {dayGroups.map((bg) => {
+                  const isExpanded = expandedExpenseKey === bg.key;
+                  const iMultiPerson = bg.rows.length > 1;
+                  const isMyBill = bg.paidById === currentUser!.id;
+                  const allConfirmed = bg.rows.every(r => r.status === 'CONFIRMED');
+                  const someSettled = bg.rows.some(r => r.status === 'SETTLED');
+                  const someDisputed = bg.rows.some(r => r.status === 'DISPUTED');
+                  const cardStatus = allConfirmed ? 'CONFIRMED' : someDisputed ? 'DISPUTED' : someSettled ? 'SETTLED' : 'PENDING';
+                  const statusColor = cardStatus === 'CONFIRMED' ? '#4CD964' : cardStatus === 'DISPUTED' ? '#FF3B30' : '#FF9500';
+
+                  return (
+                    <TouchableOpacity
+                      key={bg.key}
+                      style={[styles.expenseItem, { backgroundColor: isDark ? '#1C1C1E' : '#F6F8FA', borderColor: isDark ? '#2C2C2E' : '#EAEEF2', flexDirection: 'column', alignItems: 'stretch', padding: 0, overflow: 'hidden' }]}
+                      onPress={() => setExpandedExpenseKey(isExpanded ? null : bg.key)}
+                      onLongPress={() => bg.rows.length === 1 && deleteExpense(bg.rows[0].id)}
+                      activeOpacity={0.85}
+                    >
+                      {/* Card Header Row */}
+                      <View style={{ flexDirection: 'row', alignItems: 'center', padding: 16 }}>
+                        <View style={[styles.expenseIcon, { backgroundColor: isMyBill ? '#4CD96415' : '#FF3B3015' }]}>
+                          <IconSymbol
+                            name={isMyBill ? 'dollarsign.circle.fill' : 'clock.fill'}
+                            size={20}
+                            color={isMyBill ? '#4CD964' : '#FF3B30'}
+                          />
+                        </View>
+                        <View style={{ flex: 1, marginLeft: 12 }}>
+                          <ThemedText style={styles.expenseSubject}>{bg.subject}</ThemedText>
+                          <ThemedText style={[styles.expenseInfo, { color: isDark ? '#A1A1A6' : '#636366' }]}>
+                            {isMyBill ? 'You paid' : `${bg.paidByName} paid`} ₹{bg.originalTotal.toFixed(0)}
+                            {iMultiPerson ? ` • ${bg.rows.length + 1} people` : ''}
+                          </ThemedText>
+                        </View>
+                        <View style={{ alignItems: 'flex-end' }}>
+                          <ThemedText style={{ fontSize: 9, fontWeight: '800', color: isDark ? '#AAA' : '#48484A', marginBottom: 2 }}>
+                            {isMyBill ? 'LENT' : 'YOU OWE'}
+                          </ThemedText>
+                          <ThemedText style={[styles.expenseAmount, { color: isMyBill ? '#4CD964' : (bg.myShareAmount > 0 ? '#FF3B30' : '#888'), fontSize: 17 }]}>
+                            {isMyBill ? '+' : (bg.myShareAmount > 0 ? '-' : '')} ₹{isMyBill ? bg.totalAmount.toFixed(0) : bg.myShareAmount.toFixed(0)}
+                          </ThemedText>
+                          <View style={[styles.statusBadge, { backgroundColor: statusColor + '20', marginTop: 4 }]}>
+                            <ThemedText style={[styles.statusText, { color: statusColor }]}>{cardStatus}</ThemedText>
+                          </View>
+                        </View>
+                        {iMultiPerson && (
+                          <IconSymbol
+                            name={isExpanded ? 'chevron.up' : 'chevron.down'}
+                            size={14}
+                            color={isDark ? '#555' : '#BBB'}
+                            style={{ marginLeft: 10 }}
+                          />
+                        )}
+                      </View>
+
+                      {/* Expanded Detail Rows */}
+                      <AnimatedExpandable expanded={isExpanded} duration={350}>
+                        <View style={{ borderTopWidth: 1, borderTopColor: isDark ? '#2C2C2E' : '#EAEEF2', paddingHorizontal: 16, paddingBottom: 14 }}>
+                          {bg.rows.map((row, ri) => (
+                            <View key={row.id} style={{ flexDirection: 'row', alignItems: 'center', paddingVertical: 10, borderBottomWidth: ri < bg.rows.length - 1 ? 0.5 : 0, borderBottomColor: isDark ? '#2C2C2E' : '#EAEEF2' }}>
+                              <UserAvatar userId={row.owedById} name={row.owedByName} size={34} radius={11} />
+                              <View style={{ flex: 1, marginLeft: 10 }}>
+                                <ThemedText style={{ fontWeight: '700', fontSize: 14 }}>{row.owedByName}</ThemedText>
+                                <ThemedText style={{ fontSize: 11, color: isDark ? '#A1A1A6' : '#636366' }}>
+                                  {row.owedById === currentUser!.id ? 'You owe this' : 'Owes you'}
+                                </ThemedText>
+                              </View>
+                              <View style={{ alignItems: 'flex-end' }}>
+                                <ThemedText style={{ fontWeight: '800', fontSize: 15, color: row.owedById === currentUser!.id ? '#FF3B30' : '#4CD964' }}>₹{parseFloat(row.amount).toFixed(0)}</ThemedText>
+                                <View style={[styles.statusBadge, { backgroundColor: (row.status === 'CONFIRMED' ? '#4CD964' : row.status === 'DISPUTED' ? '#FF3B30' : '#FF9500') + '20', marginTop: 2 }]}>
+                                  <ThemedText style={[styles.statusText, { color: row.status === 'CONFIRMED' ? '#4CD964' : row.status === 'DISPUTED' ? '#FF3B30' : '#FF9500' }]}>{row.status}</ThemedText>
+                                </View>
+                              </View>
+                              {row.status === 'DISPUTED' && row.paidById === currentUser!.id && (
+                                <TouchableOpacity
+                                  onPress={() => startEditExpense(row)}
+                                  style={{ marginLeft: 8, paddingHorizontal: 10, paddingVertical: 5, backgroundColor: Colors[isDark ? 'dark' : 'light'].primary, borderRadius: 8 }}
+                                >
+                                  <ThemedText style={{ color: '#FFF', fontSize: 11, fontWeight: '800' }}>EDIT</ThemedText>
+                                </TouchableOpacity>
+                              )}
+                            </View>
+                          ))}
+                        </View>
+                      </AnimatedExpandable>
+                    </TouchableOpacity>
+                  );
+                })}
               </View>
-            );
-          }
+            ));
+          })()}
 
-          return groupedList.map(([dateTitle, dayExpenses]) => (
-            <View key={dateTitle}>
-              <View style={styles.dateLabelContainer}>
-                <ThemedText style={styles.dateLabel}>{dateTitle}</ThemedText>
-              </View>
-              {dayExpenses.map((expense) => (
-                <TouchableOpacity
-                  key={expense.id}
-                  style={[styles.expenseItem, { backgroundColor: isDark ? '#1C1C1E' : '#FFF' }]}
-                  onLongPress={() => deleteExpense(expense.id)}
-                >
-                  <View style={[styles.expenseIcon, { backgroundColor: expense.status === 'CONFIRMED' ? '#4CD96415' : '#FF950015' }]}>
-                    <IconSymbol
-                      name={expense.status === 'CONFIRMED' ? 'dollarsign.circle.fill' : 'clock.fill'}
-                      size={20}
-                      color={expense.status === 'CONFIRMED' ? '#4CD964' : '#FF9500'}
-                    />
-                  </View>
-                  <View style={{ flex: 1, marginLeft: 12 }}>
-                    <ThemedText style={styles.expenseSubject}>{expense.subject}</ThemedText>
-                    <ThemedText style={styles.expenseInfo}>
-                      {expense.paidById === currentUser!.id ? 'You paid ' : `${expense.paidByName} paid `}
-                      {expense.owedById === currentUser!.id ? 'your share' : `for ${expense.owedByName}`}
-                    </ThemedText>
-                    <ThemedText style={{ fontSize: 10, opacity: 0.4, marginTop: 2 }}>
-                      {expense.createdAt?.toDate().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: true })}
-                    </ThemedText>
-                  </View>
-                  <View style={{ alignItems: 'flex-end' }}>
-                    <ThemedText style={[styles.expenseAmount, { color: expense.paidById === currentUser!.id ? '#4CD964' : '#FF3B30' }]}>
-                      {expense.paidById === currentUser!.id ? '+' : '-'} ₹{expense.amount}
-                    </ThemedText>
-                    <View style={[styles.statusBadge, { backgroundColor: expense.status === 'CONFIRMED' ? '#4CD96420' : (expense.status === 'DISPUTED' ? '#FF3B3020' : '#FF950020') }]}>
-                      <ThemedText style={[styles.statusText, { color: expense.status === 'CONFIRMED' ? '#4CD964' : (expense.status === 'DISPUTED' ? '#FF3B30' : '#FF9500') }]}>
-                        {expense.status}
-                      </ThemedText>
-                    </View>
-                    {expense.status === 'DISPUTED' && expense.paidById === currentUser!.id && (
-                      <TouchableOpacity
-                        onPress={() => startEditExpense(expense)}
-                        style={{ marginTop: 8, paddingHorizontal: 12, paddingVertical: 6, backgroundColor: Colors[isDark ? 'dark' : 'light'].primary, borderRadius: 8 }}
-                      >
-                        <ThemedText style={{ color: '#FFF', fontSize: 12, fontWeight: '800' }}>EDIT BILL</ThemedText>
-                      </TouchableOpacity>
+        </ScrollView>
+
+        {/* ADD EXPENSE MODAL */}
+        < Modal animationType="slide" transparent={true} visible={isExpenseModalVisible} >
+          <View style={styles.modalOverlay}>
+            <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : undefined} style={styles.modalKeyView}>
+              <View style={[styles.expenseModal, { backgroundColor: isDark ? '#1C1C1E' : '#FFFFFF' }]}>
+                <View style={styles.modalHeader}>
+                  <ThemedText style={styles.modalTitle}>Add Transaction</ThemedText>
+                  <TouchableOpacity onPress={() => { setEditingBillId(null); setIsExpenseModalVisible(false); }}>
+                    <IconSymbol name="plus" size={24} color={isDark ? '#555' : '#AAA'} style={{ transform: [{ rotate: '45deg' }] }} />
+                  </TouchableOpacity>
+                </View>
+
+                <ScrollView showsVerticalScrollIndicator={false}>
+                  {billItems.map((item, index) => {
+                    const totalPct = Object.values(item.splits).reduce((sum, val) => sum + (parseFloat(val) || 0), 0);
+                    const remainingPct = Math.max(0, 100 - totalPct);
+
+                    return (
+                      <View key={item.id} style={[styles.billItemContainer, { borderBottomColor: isDark ? '#2C2C2E' : '#F2F2F7' }]}>
+                        <View style={styles.itemHeader}>
+                          <ThemedText style={styles.itemIndex}>ITEM #{index + 1}</ThemedText>
+                          {billItems.length > 1 && (
+                            <TouchableOpacity onPress={() => removeItem(item.id)}>
+                              <IconSymbol name="plus" size={20} color="#FF3B30" style={{ transform: [{ rotate: '45deg' }] }} />
+                            </TouchableOpacity>
+                          )}
+                        </View>
+
+                        <View style={[styles.amountInputRow, { borderBottomColor: isDark ? '#3A3A3C' : '#E5E5E7' }]}>
+                          <ThemedText style={styles.currencySymbol}>₹</ThemedText>
+                          <TextInput
+                            style={[styles.largeInput, { color: isDark ? '#fff' : '#000' }]}
+                            placeholder="0"
+                            placeholderTextColor={isDark ? '#333' : '#CCC'}
+                            keyboardType="numeric"
+                            value={item.amount}
+                            onChangeText={(val) => updateItem(item.id, { amount: val })}
+                          />
+                        </View>
+
+                        <TextInput
+                          style={[styles.subjectInput, { color: isDark ? '#fff' : '#000', backgroundColor: isDark ? '#2C2C2E' : '#F2F2F7' }]}
+                          placeholder="What is this for?"
+                          placeholderTextColor={isDark ? '#555' : '#AAA'}
+                          value={item.subject}
+                          onChangeText={(val) => updateItem(item.id, { subject: val })}
+                        />
+
+                        <View style={[styles.splitToggleContainer, { backgroundColor: isDark ? '#2C2C2E' : '#F2F2F7' }]}>
+                          <TouchableOpacity
+                            style={[styles.toggleOption, item.splitType === 'SELECTED' && [styles.toggleActive, { backgroundColor: isDark ? '#3A3A3C' : '#FFF' }]]}
+                            onPress={() => updateItem(item.id, { splitType: 'SELECTED', singleOwerId: undefined })}
+                          >
+                            <ThemedText style={[styles.toggleText, item.splitType === 'SELECTED' && styles.toggleTextActive]}>Single Person</ThemedText>
+                          </TouchableOpacity>
+                          <TouchableOpacity
+                            style={[styles.toggleOption, item.splitType === 'SPLIT' && [styles.toggleActive, { backgroundColor: isDark ? '#3A3A3C' : '#FFF' }]]}
+                            onPress={() => updateItem(item.id, { splitType: 'SPLIT' })}
+                          >
+                            <ThemedText style={[styles.toggleText, item.splitType === 'SPLIT' && styles.toggleTextActive]}>Split %</ThemedText>
+                          </TouchableOpacity>
+                          <TouchableOpacity
+                            style={[styles.toggleOption, item.splitType === 'EQUAL' && [styles.toggleActive, { backgroundColor: isDark ? '#3A3A3C' : '#FFF' }]]}
+                            onPress={() => updateItem(item.id, { splitType: 'EQUAL', selectedOwerIds: activeGroup.members.filter(m => m.id !== currentUser.id).map(m => m.id), includeMe: true })}
+                          >
+                            <ThemedText style={[styles.toggleText, item.splitType === 'EQUAL' && styles.toggleTextActive]}>Split Equal</ThemedText>
+                          </TouchableOpacity>
+                        </View>
+
+                        <View style={styles.membersArea}>
+                          {item.splitType === 'SPLIT' && (
+                            <View style={styles.splitHeader}>
+                              <ThemedText style={styles.remainingText}>
+                                {remainingPct > 0 ? `${remainingPct}% remaining` : 'Total 100% reached'}
+                              </ThemedText>
+                            </View>
+                          )}
+
+                          {/* Include Me toggle — only for EQUAL split */}
+                          {item.splitType === 'EQUAL' && (
+                            <TouchableOpacity
+                              onPress={() => updateItem(item.id, { includeMe: !item.includeMe })}
+                              style={{ flexDirection: 'row', alignItems: 'center', paddingVertical: 12, borderBottomWidth: 0.5, borderColor: isDark ? '#2C2C2E' : '#F2F2F7', marginBottom: 4 }}
+                            >
+                              <AnimatedCheckbox
+                                checked={!!item.includeMe}
+                                onPress={() => updateItem(item.id, { includeMe: !item.includeMe })}
+                                color="#0066FF"
+                                size={28}
+                              />
+                              <View style={{ flex: 1, marginLeft: 12 }}>
+                                <ThemedText style={{ fontWeight: '700', fontSize: 15 }}>Include Me in Split</ThemedText>
+                                <ThemedText style={{ fontSize: 12, color: isDark ? '#A1A1A6' : '#636366' }}>
+                                  {item.includeMe
+                                    ? `Your share: ₹${(parseFloat(item.amount || '0') / (item.selectedOwerIds.length + 1)).toFixed(0)}`
+                                    : 'You bear no share — full amount split among others'}
+                                </ThemedText>
+                              </View>
+                            </TouchableOpacity>
+                          )}
+
+                          {activeGroup.members.filter(m => m.id !== currentUser.id).map((member) => (
+                            <View key={member.id} style={styles.memberRow}>
+                              <TouchableOpacity
+                                style={styles.memberInfo}
+                                onPress={() => {
+                                  if (item.splitType === 'SELECTED') {
+                                    updateItem(item.id, { singleOwerId: member.id });
+                                  } else if (item.splitType === 'EQUAL') {
+                                    const current = item.selectedOwerIds;
+                                    const isSelected = current.includes(member.id);
+                                    updateItem(item.id, {
+                                      selectedOwerIds: isSelected ? current.filter(id => id !== member.id) : [...current, member.id]
+                                    });
+                                  }
+                                }}
+                              >
+                                <UserAvatar userId={member.id} name={member.name} size={36} radius={12} />
+                                <View style={{ flex: 1, marginLeft: 14 }}>
+                                  <ThemedText style={styles.memberName}>{member.name}</ThemedText>
+                                  {item.splitType === 'EQUAL' && item.selectedOwerIds.includes(member.id) && (
+                                    <ThemedText style={{ fontSize: 12, color: '#007AFF', fontWeight: '600' }}>
+                                      ₹{(parseFloat(item.amount || '0') / Math.max(item.includeMe ? item.selectedOwerIds.length + 1 : item.selectedOwerIds.length, 1)).toFixed(0)} each
+                                    </ThemedText>
+                                  )}
+                                </View>
+                              </TouchableOpacity>
+
+                              {/* SELECTED: animated radio — only one can be chosen */}
+                              {item.splitType === 'SELECTED' && (
+                                <AnimatedRadio
+                                  selected={item.singleOwerId === member.id}
+                                  onPress={() => updateItem(item.id, { singleOwerId: member.id })}
+                                  color="#0066FF"
+                                  size={26}
+                                />
+                              )}
+
+                              {/* EQUAL: animated checkbox — multiple can be chosen */}
+                              {item.splitType === 'EQUAL' && (
+                                <AnimatedCheckbox
+                                  checked={item.selectedOwerIds.includes(member.id)}
+                                  onPress={() => {
+                                    const current = item.selectedOwerIds;
+                                    const isSelected = current.includes(member.id);
+                                    updateItem(item.id, {
+                                      selectedOwerIds: isSelected ? current.filter(id => id !== member.id) : [...current, member.id]
+                                    });
+                                    Haptics.selectionAsync();
+                                  }}
+                                  color="#0066FF"
+                                  size={26}
+                                  square={true}
+                                />
+                              )}
+
+                              {item.splitType === 'SPLIT' && (
+                                <View style={[styles.percentageInputWrapper, { backgroundColor: isDark ? '#3A3A3C' : '#F2F2F7' }]}>
+                                  <TextInput
+                                    style={[styles.percentageInput, { color: isDark ? '#fff' : '#000' }]}
+                                    placeholder="0"
+                                    placeholderTextColor={isDark ? '#555' : '#AAA'}
+                                    keyboardType="numeric"
+                                    value={item.splits[member.id] || ''}
+                                    onChangeText={(val) => updateSplit(item.id, member.id, val)}
+                                  />
+                                  <ThemedText style={styles.pctSign}>%</ThemedText>
+                                </View>
+                              )}
+                            </View>
+                          ))}
+                        </View>
+                      </View>
+                    );
+                  })}
+
+                  <TouchableOpacity style={styles.addItemBtn} onPress={addAnotherItem}>
+                    <IconSymbol name="plus" size={20} color="#007AFF" />
+                    <ThemedText style={styles.addItemText}>Add Another Item</ThemedText>
+                  </TouchableOpacity>
+
+                  <TouchableOpacity
+                    style={[styles.submitExpenseBtn, { marginTop: 20 }]}
+                    onPress={handleAddExpense}
+                    disabled={isSubmittingExpense}
+                  >
+                    {isSubmittingExpense ? (
+                      <ActivityIndicator color="#FFF" />
+                    ) : (
+                      <ThemedText style={styles.submitExpenseText}>{editingBillId ? 'Update Bill' : 'Create Bill'}</ThemedText>
                     )}
-                  </View>
-                </TouchableOpacity>
-              ))}
-            </View>
-          ));
-        })()}
-      </ScrollView>
+                  </TouchableOpacity>
+                </ScrollView>
+              </View>
+            </KeyboardAvoidingView>
+          </View>
+        </Modal >
 
-      {/* ADD EXPENSE MODAL */}
-      < Modal animationType="slide" transparent={true} visible={isExpenseModalVisible} >
-        <View style={styles.modalOverlay}>
-          <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : undefined} style={styles.modalKeyView}>
-            <View style={[styles.expenseModal, { backgroundColor: isDark ? '#1C1C1E' : '#FFFFFF' }]}>
+        {/* INVITE SEARCH MODAL */}
+        < Modal animationType="slide" transparent={true} visible={isInviteSearchVisible} >
+          <View style={styles.modalOverlay}>
+            <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : undefined} style={styles.modalKeyView}>
+              <View style={[styles.expenseModal, { backgroundColor: isDark ? '#1C1C1E' : '#FFFFFF', height: height * 0.7 }]}>
+                <View style={styles.modalHeader}>
+                  <ThemedText style={styles.modalTitle}>Invite Member</ThemedText>
+                  <TouchableOpacity onPress={() => setIsInviteSearchVisible(false)}>
+                    <IconSymbol name="xmark" size={24} color={isDark ? '#555' : '#AAA'} />
+                  </TouchableOpacity>
+                </View>
+
+                <View style={[styles.searchBar, { backgroundColor: isDark ? '#2C2C2E' : '#F2F2F7' }]}>
+                  <IconSymbol name="magnifyingglass" size={18} color={isDark ? '#555' : '#AAA'} />
+                  <TextInput
+                    style={[styles.searchInput, { color: isDark ? '#fff' : '#000' }]}
+                    placeholder="Enter unique user ID..."
+                    placeholderTextColor={isDark ? '#555' : '#AAA'}
+                    value={userSearchTerm}
+                    onChangeText={handleSearch}
+                    autoCapitalize="none"
+                  />
+                </View>
+
+
+                <ScrollView style={{ marginTop: 10 }} showsVerticalScrollIndicator={false}>
+                  {isSearching ? (
+                    <ActivityIndicator style={{ marginTop: 20 }} color="#007AFF" />
+                  ) : (
+                    <View>
+                      {(() => {
+                        const invitedIds = new Set(sessionInvitedUsers.map(u => u.id));
+
+                        // Show sessionDiscoveredUsers as the base list
+                        // Filter them based on keyword if search term is active, otherwise show all discovered
+                        let displayList = sessionDiscoveredUsers;
+                        if (userSearchTerm.length >= 2) {
+                          displayList = sessionDiscoveredUsers.filter(u =>
+                            u.name.toLowerCase().includes(userSearchTerm.toLowerCase()) ||
+                            u.id.toLowerCase().includes(userSearchTerm.toLowerCase())
+                          );
+                        }
+
+                        if (displayList.length === 0 && !isSearching) {
+                          return (
+                            <View style={styles.emptySearch}>
+                              <ThemedText style={styles.emptySearchText}>
+                                {userSearchTerm.length < 2 ? 'Type at least 2 characters to search' : 'No users found'}
+                              </ThemedText>
+                            </View>
+                          );
+                        }
+
+                        return displayList.map((user) => {
+                          const isAlreadyMember = activeGroup.members.some(m => m.id === user.id);
+                          const isInvitedInSession = invitedIds.has(user.id);
+                          const isInactive = isAlreadyMember || isInvitedInSession;
+                          const isInviting = invitingUserId === user.id;
+
+                          return (
+                            <View key={user.id} style={[styles.searchResultItem, { borderBottomColor: isDark ? '#2C2C2E' : '#F9F9F9' }]}>
+                              {user.avatarUrl ? (
+                                <Image source={{ uri: user.avatarUrl }} style={{ width: 44, height: 44, borderRadius: 14 }} />
+                              ) : (
+                                <View style={[styles.searchAvatar, { backgroundColor: user.avatarColor || '#007AFF' }]}>
+                                  <ThemedText style={styles.searchAvatarText}>{user.name.charAt(0)}</ThemedText>
+                                </View>
+                              )}
+                              <View style={{ flex: 1, marginLeft: 12 }}>
+                                <ThemedText style={styles.searchResultName}>{user.name}</ThemedText>
+                                <ThemedText style={styles.searchResultId}>@{user.id}</ThemedText>
+                              </View>
+                              <TouchableOpacity
+                                style={[
+                                  styles.inviteSmallBtn,
+                                  { backgroundColor: isInactive ? '#34C759' : '#007AFF', opacity: isInactive ? 0.8 : 1 }
+                                ]}
+                                onPress={() => !isInactive && !isInviting && sendInvite(user)}
+                                disabled={isInactive || isInviting}
+                              >
+                                {isInviting ? (
+                                  <ActivityIndicator size="small" color="#FFF" />
+                                ) : (
+                                  <ThemedText style={styles.inviteSmallBtnText}>
+                                    {isAlreadyMember ? 'Member' : isInvitedInSession ? 'Invited' : 'Invite'}
+                                  </ThemedText>
+                                )}
+                              </TouchableOpacity>
+                            </View>
+                          );
+                        });
+                      })()}
+                    </View>
+                  )}
+                </ScrollView>
+              </View>
+            </KeyboardAvoidingView>
+          </View>
+        </Modal >
+
+        {/* GROUP INFO MODAL (WhatsApp Style) */}
+        < Modal animationType="slide" transparent={true} visible={isGroupInfoVisible} >
+          <View style={styles.modalOverlay}>
+            <View style={[styles.modalContent, { backgroundColor: isDark ? '#1C1C1E' : '#FFFFFF', height: height * 0.9 }]}>
               <View style={styles.modalHeader}>
-                <ThemedText style={styles.modalTitle}>Add Transaction</ThemedText>
-                <TouchableOpacity onPress={() => { setEditingBillId(null); setIsExpenseModalVisible(false); }}>
+                <ThemedText style={styles.modalTitle}>Group Info</ThemedText>
+                <TouchableOpacity onPress={() => setIsGroupInfoVisible(false)}>
                   <IconSymbol name="plus" size={24} color={isDark ? '#555' : '#AAA'} style={{ transform: [{ rotate: '45deg' }] }} />
                 </TouchableOpacity>
               </View>
 
-              <ScrollView showsVerticalScrollIndicator={false}>
-                {billItems.map((item, index) => {
-                  const totalPct = Object.values(item.splits).reduce((sum, val) => sum + (parseFloat(val) || 0), 0);
-                  const remainingPct = Math.max(0, 100 - totalPct);
+              <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={{ paddingBottom: 40 }}>
+                {/* Header Info */}
+                <View style={{ alignItems: 'center', marginBottom: 30 }}>
+                  <TouchableOpacity onPress={handlePickGroupIcon} style={styles.avatarWrapper}>
+                    <View style={[styles.avatarMain, { backgroundColor: Colors[isDark ? 'dark' : 'light'].surface, elevation: 4, shadowColor: '#000', shadowOffset: { width: 0, height: 4 }, shadowOpacity: 0.1, shadowRadius: 8 }]}>
+                      {isUploadingGroupIcon ? (
+                        <ActivityIndicator color={Colors[isDark ? 'dark' : 'light'].primary} />
+                      ) : activeGroup.groupIconUrl ? (
+                        <Image source={{ uri: activeGroup.groupIconUrl }} style={styles.avatarImage} />
+                      ) : (
+                        <ThemedText style={[styles.avatarLetter, { color: Colors[isDark ? 'dark' : 'light'].primary }]}>
+                          {activeGroup.name.charAt(0).toUpperCase()}
+                        </ThemedText>
+                      )}
+                    </View>
+                    <View style={[styles.editBadge, { backgroundColor: Colors[isDark ? 'dark' : 'light'].primary }]}>
+                      <IconSymbol name="camera.fill" size={14} color="#FFF" />
+                    </View>
+                  </TouchableOpacity>
+                </View>
 
-                  return (
-                    <View key={item.id} style={[styles.billItemContainer, { borderBottomColor: isDark ? '#2C2C2E' : '#F2F2F7' }]}>
-                      <View style={styles.itemHeader}>
-                        <ThemedText style={styles.itemIndex}>ITEM #{index + 1}</ThemedText>
-                        {billItems.length > 1 && (
-                          <TouchableOpacity onPress={() => removeItem(item.id)}>
-                            <IconSymbol name="plus" size={20} color="#FF3B30" style={{ transform: [{ rotate: '45deg' }] }} />
+                {activeGroup.createdBy === currentUser?.id ? (
+                  <View style={[styles.menuBlock, { backgroundColor: Colors[isDark ? 'dark' : 'light'].surface, padding: 20, marginBottom: 25 }]}>
+                    <ThemedText style={styles.inputLabel}>GROUP DETAILS</ThemedText>
+                    <View style={styles.inputWrapper}>
+                      <TextInput
+                        style={[styles.onboardingInput, { color: isDark ? '#fff' : '#000', borderColor: isDark ? '#3A3A3C' : '#F2F2F7', backgroundColor: isDark ? '#000' : '#F8F9FA' }]}
+                        placeholder="Group Name"
+                        value={editGroupName}
+                        onChangeText={setEditGroupName}
+                      />
+                    </View>
+
+                    <View style={[styles.inputWrapper, { marginTop: 15 }]}>
+                      <TextInput
+                        style={[styles.onboardingInput, { color: isDark ? '#fff' : '#000', borderColor: isDark ? '#3A3A3C' : '#F2F2F7', backgroundColor: isDark ? '#000' : '#F8F9FA', height: 80, textAlignVertical: 'top', paddingTop: 12 }]}
+                        placeholder="Add group description..."
+                        value={editGroupDescription}
+                        onChangeText={setEditGroupDescription}
+                        multiline
+                      />
+                    </View>
+
+                    <View style={[styles.settingsItem, { marginTop: 10, paddingVertical: 15 }]}>
+                      <View style={{ flex: 1 }}>
+                        <ThemedText style={{ fontWeight: '700', fontSize: 15 }}>Members can invite</ThemedText>
+                        <ThemedText style={{ fontSize: 12, opacity: 0.5 }}>Allow others to add members</ThemedText>
+                      </View>
+                      <TouchableOpacity
+                        onPress={() => setCanMembersInvite(!canMembersInvite)}
+                        style={[styles.toggleSwitch, { backgroundColor: canMembersInvite ? '#34C759' : '#8E8E93' }]}
+                      >
+                        <View style={[styles.switchKnob, { marginLeft: canMembersInvite ? 20 : 2 }]} />
+                      </TouchableOpacity>
+                    </View>
+
+                    <TouchableOpacity
+                      style={[styles.onboardingButton, { marginTop: 10, borderRadius: 16 }, isUpdatingGroup && { opacity: 0.7 }]}
+                      onPress={handleEditGroup}
+                      disabled={isUpdatingGroup}
+                    >
+                      {isUpdatingGroup ? (
+                        <ActivityIndicator color="#FFF" size="small" />
+                      ) : (
+                        <ThemedText style={styles.onboardingButtonText}>Update Group Info</ThemedText>
+                      )}
+                    </TouchableOpacity>
+                  </View>
+                ) : (
+                  <View style={{ marginBottom: 30, alignItems: 'center' }}>
+                    <ThemedText style={{ fontSize: 28, fontWeight: '900', letterSpacing: -0.5 }}>{activeGroup.name}</ThemedText>
+                    <ThemedText style={{ marginTop: 8, opacity: 0.6, textAlign: 'center', paddingHorizontal: 40, fontSize: 15, lineHeight: 22 }}>
+                      {activeGroup.description || 'Seamlessly splitting bills with the crew.'}
+                    </ThemedText>
+                  </View>
+                )}
+
+                <View style={{ paddingHorizontal: 5 }}>
+                  <ThemedText style={styles.sectionHeading}>Members ({activeGroup.members.length})</ThemedText>
+                  <View style={[styles.menuBlock, { backgroundColor: Colors[isDark ? 'dark' : 'light'].surface }]}>
+                    {activeGroup.members.map((member, index) => (
+                      <View key={member.id} style={[styles.settingsRow, index < activeGroup.members.length - 1 && { borderBottomWidth: 1, borderBottomColor: isDark ? '#2C2C2E' : '#F2F2F7' }]}>
+                        <UserAvatar userId={member.id} name={member.name} size={44} radius={18} />
+                        <View style={{ flex: 1, marginLeft: 15 }}>
+                          <ThemedText style={{ fontWeight: '700', fontSize: 16 }}>{member.name}</ThemedText>
+                          <ThemedText style={{ fontSize: 12, opacity: 0.4, fontWeight: '600' }}>
+                            {member.id === activeGroup.createdBy ? 'GROUP CREATOR' : 'MEMBER'}
+                          </ThemedText>
+                        </View>
+                        {activeGroup.createdBy === currentUser?.id && member.id !== currentUser?.id && (
+                          <TouchableOpacity onPress={() => handleRemoveMember(member.id)} style={[styles.iconSquare, { backgroundColor: '#FF3B3015' }]}>
+                            <IconSymbol name="plus" size={18} color="#FF3B30" style={{ transform: [{ rotate: '45deg' }] }} />
                           </TouchableOpacity>
                         )}
                       </View>
+                    ))}
+                  </View>
+                </View>
 
-                      <View style={[styles.amountInputRow, { borderBottomColor: isDark ? '#3A3A3C' : '#E5E5E7' }]}>
-                        <ThemedText style={styles.currencySymbol}>₹</ThemedText>
-                        <TextInput
-                          style={[styles.largeInput, { color: isDark ? '#fff' : '#000' }]}
-                          placeholder="0"
-                          placeholderTextColor={isDark ? '#333' : '#CCC'}
-                          keyboardType="numeric"
-                          value={item.amount}
-                          onChangeText={(val) => updateItem(item.id, { amount: val })}
-                        />
-                      </View>
-
-                      <TextInput
-                        style={[styles.subjectInput, { color: isDark ? '#fff' : '#000', backgroundColor: isDark ? '#2C2C2E' : '#F2F2F7' }]}
-                        placeholder="What is this for?"
-                        placeholderTextColor={isDark ? '#555' : '#AAA'}
-                        value={item.subject}
-                        onChangeText={(val) => updateItem(item.id, { subject: val })}
-                      />
-
-                      <View style={[styles.splitToggleContainer, { backgroundColor: isDark ? '#2C2C2E' : '#F2F2F7' }]}>
-                        <TouchableOpacity
-                          style={[styles.toggleOption, item.splitType === 'FULL' && [styles.toggleActive, { backgroundColor: isDark ? '#3A3A3C' : '#FFF' }]]}
-                          onPress={() => updateItem(item.id, { splitType: 'FULL' })}
-                        >
-                          <ThemedText style={[styles.toggleText, item.splitType === 'FULL' && styles.toggleTextActive]}>Single User</ThemedText>
-                        </TouchableOpacity>
-                        <TouchableOpacity
-                          style={[styles.toggleOption, item.splitType === 'SPLIT' && [styles.toggleActive, { backgroundColor: isDark ? '#3A3A3C' : '#FFF' }]]}
-                          onPress={() => updateItem(item.id, { splitType: 'SPLIT' })}
-                        >
-                          <ThemedText style={[styles.toggleText, item.splitType === 'SPLIT' && styles.toggleTextActive]}>Split %</ThemedText>
-                        </TouchableOpacity>
-                        <TouchableOpacity
-                          style={[styles.toggleOption, item.splitType === 'EQUAL' && [styles.toggleActive, { backgroundColor: isDark ? '#3A3A3C' : '#FFF' }]]}
-                          onPress={() => updateItem(item.id, { splitType: 'EQUAL' })}
-                        >
-                          <ThemedText style={[styles.toggleText, item.splitType === 'EQUAL' && styles.toggleTextActive]}>Split All</ThemedText>
-                        </TouchableOpacity>
-                      </View>
-
-                      <View style={styles.membersArea}>
-                        {item.splitType === 'SPLIT' && (
-                          <View style={styles.splitHeader}>
-                            <ThemedText style={styles.remainingText}>
-                              {remainingPct > 0 ? `${remainingPct}% remaining` : 'Total 100% reached'}
-                            </ThemedText>
-                          </View>
-                        )}
-
-                        {activeGroup.members.filter(m => m.id !== currentUser.id).map((member) => (
-                          <View key={member.id} style={styles.memberRow}>
-                            <TouchableOpacity
-                              style={styles.memberInfo}
-                              onPress={() => item.splitType === 'FULL' && updateItem(item.id, { singleOwerId: member.id })}
-                            >
-                              <UserAvatar userId={member.id} name={member.name} size={36} radius={12} />
-                              <ThemedText style={styles.memberName}>{member.name}</ThemedText>
-                            </TouchableOpacity>
-
-                            {item.splitType === 'FULL' && (
-                              <TouchableOpacity
-                                onPress={() => updateItem(item.id, { singleOwerId: member.id })}
-                                style={[styles.selectionCircle, item.singleOwerId === member.id && styles.selectionCircleActive]}
-                              >
-                                {item.singleOwerId === member.id && <View style={styles.selectionInner} />}
-                              </TouchableOpacity>
-                            )}
-
-                            {item.splitType === 'SPLIT' && (
-                              <View style={[styles.percentageInputWrapper, { backgroundColor: isDark ? '#3A3A3C' : '#F2F2F7' }]}>
-                                <TextInput
-                                  style={[styles.percentageInput, { color: isDark ? '#fff' : '#000' }]}
-                                  placeholder="0"
-                                  placeholderTextColor={isDark ? '#555' : '#AAA'}
-                                  keyboardType="numeric"
-                                  value={item.splits[member.id] || ''}
-                                  onChangeText={(val) => updateSplit(item.id, member.id, val)}
-                                />
-                                <ThemedText style={styles.pctSign}>%</ThemedText>
-                              </View>
-                            )}
-
-                            {item.splitType === 'EQUAL' && (
-                              <View style={{ opacity: 0.5 }}>
-                                <ThemedText style={{ fontSize: 13, fontWeight: '700', color: '#007AFF' }}>AUTO</ThemedText>
-                              </View>
-                            )}
-                          </View>
-                        ))}
-                      </View>
+                {!isExited && (
+                  <View style={{ marginTop: 35, paddingHorizontal: 5 }}>
+                    <ThemedText style={[styles.sectionHeading, { color: '#FF3B30' }]}>Danger Zone</ThemedText>
+                    <View style={[styles.menuBlock, { backgroundColor: Colors[isDark ? 'dark' : 'light'].surface }]}>
+                      <TouchableOpacity
+                        style={styles.settingsRow}
+                        onPress={handleExitGroupPress}
+                      >
+                        <View style={[styles.iconSquare, { backgroundColor: '#FF3B3015' }]}>
+                          <IconSymbol name="rectangle.portrait.and.arrow.right.fill" size={18} color="#FF3B30" />
+                        </View>
+                        <ThemedText style={{ flex: 1, fontWeight: '700', color: '#FF3B30' }}>Leave this Group</ThemedText>
+                      </TouchableOpacity>
                     </View>
-                  );
-                })}
+                  </View>
+                )}
 
-                <TouchableOpacity style={styles.addItemBtn} onPress={addAnotherItem}>
-                  <IconSymbol name="plus" size={20} color="#007AFF" />
-                  <ThemedText style={styles.addItemText}>Add Another Item</ThemedText>
+              </ScrollView>
+            </View>
+          </View>
+        </Modal >
+
+        {/* TRANSFER ADMIN MODAL */}
+        < Modal animationType="slide" transparent={true} visible={isTransferAdminModalVisible} >
+          <View style={styles.modalOverlay}>
+            <View style={[styles.modalContent, { backgroundColor: isDark ? '#1C1C1E' : '#FFFFFF', height: height * 0.7 }]}>
+              <View style={styles.modalHeader}>
+                <ThemedText style={styles.modalTitle}>New Admin</ThemedText>
+                <TouchableOpacity onPress={() => setIsTransferAdminModalVisible(false)}>
+                  <IconSymbol name="plus" size={24} color={isDark ? '#555' : '#AAA'} style={{ transform: [{ rotate: '45deg' }] }} />
+                </TouchableOpacity>
+              </View>
+
+              <ThemedText style={{ fontSize: 15, opacity: 0.6, marginBottom: 20 }}>
+                As the creator, you must transfer administrative power to another member before leaving.
+              </ThemedText>
+
+              <ScrollView showsVerticalScrollIndicator={false}>
+                <View style={[styles.menuBlock, { backgroundColor: isDark ? '#000' : '#F8F9FA' }]}>
+                  {activeGroup?.members.filter(m => m.id !== currentUser?.id).map((member, index, arr) => (
+                    <TouchableOpacity
+                      key={member.id}
+                      onPress={() => setSelectedNewAdminId(member.id)}
+                      style={[
+                        styles.settingsRow,
+                        index < arr.length - 1 && { borderBottomWidth: 1, borderBottomColor: isDark ? '#2C2C2E' : '#F2F2F7' }
+                      ]}
+                    >
+                      <UserAvatar userId={member.id} name={member.name} size={40} radius={14} />
+                      <ThemedText style={{ flex: 1, marginLeft: 15, fontWeight: '700', fontSize: 16 }}>{member.name}</ThemedText>
+                      <View style={[styles.selectionCircle, selectedNewAdminId === member.id && styles.selectionCircleActive]}>
+                        {selectedNewAdminId === member.id && <View style={styles.selectionInner} />}
+                      </View>
+                    </TouchableOpacity>
+                  ))}
+                </View>
+
+                <TouchableOpacity
+                  style={[styles.onboardingButton, { marginTop: 20, backgroundColor: selectedNewAdminId ? '#0066FF' : '#8E8E93' }, isExitingGroup && { opacity: 0.7 }]}
+                  onPress={() => performExit(selectedNewAdminId || undefined)}
+                  disabled={!selectedNewAdminId || isExitingGroup}
+                >
+                  {isExitingGroup ? (
+                    <ActivityIndicator color="#FFF" size="small" />
+                  ) : (
+                    <ThemedText style={styles.onboardingButtonText}>Transfer and Exit</ThemedText>
+                  )}
                 </TouchableOpacity>
 
                 <TouchableOpacity
-                  style={[styles.submitExpenseBtn, { marginTop: 20 }]}
-                  onPress={handleAddExpense}
-                  disabled={isSubmittingExpense}
+                  style={{ alignSelf: 'center', marginTop: 20, padding: 10 }}
+                  onPress={() => performExit()}
                 >
-                  {isSubmittingExpense ? (
-                    <ActivityIndicator color="#FFF" />
-                  ) : (
-                    <ThemedText style={styles.submitExpenseText}>{editingBillId ? 'Update Bill' : 'Create Bill'}</ThemedText>
-                  )}
+                  <ThemedText style={{ color: '#0066FF', fontWeight: '800' }}>Skip / Auto-pick First Member</ThemedText>
                 </TouchableOpacity>
               </ScrollView>
             </View>
-          </KeyboardAvoidingView>
-        </View>
-      </Modal >
-
-      {/* INVITE SEARCH MODAL */}
-      < Modal animationType="slide" transparent={true} visible={isInviteSearchVisible} >
-        <View style={styles.modalOverlay}>
-          <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : undefined} style={styles.modalKeyView}>
-            <View style={[styles.expenseModal, { backgroundColor: isDark ? '#1C1C1E' : '#FFFFFF', height: height * 0.7 }]}>
-              <View style={styles.modalHeader}>
-                <ThemedText style={styles.modalTitle}>Invite Member</ThemedText>
-                <TouchableOpacity onPress={() => setIsInviteSearchVisible(false)}>
-                  <IconSymbol name="xmark" size={24} color={isDark ? '#555' : '#AAA'} />
-                </TouchableOpacity>
-              </View>
-
-              <View style={[styles.searchBar, { backgroundColor: isDark ? '#2C2C2E' : '#F2F2F7' }]}>
-                <IconSymbol name="magnifyingglass" size={18} color={isDark ? '#555' : '#AAA'} />
-                <TextInput
-                  style={[styles.searchInput, { color: isDark ? '#fff' : '#000' }]}
-                  placeholder="Enter unique user ID..."
-                  placeholderTextColor={isDark ? '#555' : '#AAA'}
-                  value={userSearchTerm}
-                  onChangeText={handleSearch}
-                  autoCapitalize="none"
-                />
-              </View>
-
-
-              <ScrollView style={{ marginTop: 10 }} showsVerticalScrollIndicator={false}>
-                {isSearching ? (
-                  <ActivityIndicator style={{ marginTop: 20 }} color="#007AFF" />
-                ) : (
-                  <View>
-                    {(() => {
-                      const invitedIds = new Set(sessionInvitedUsers.map(u => u.id));
-
-                      // Show sessionDiscoveredUsers as the base list
-                      // Filter them based on keyword if search term is active, otherwise show all discovered
-                      let displayList = sessionDiscoveredUsers;
-                      if (userSearchTerm.length >= 2) {
-                        displayList = sessionDiscoveredUsers.filter(u =>
-                          u.name.toLowerCase().includes(userSearchTerm.toLowerCase()) ||
-                          u.id.toLowerCase().includes(userSearchTerm.toLowerCase())
-                        );
-                      }
-
-                      if (displayList.length === 0 && !isSearching) {
-                        return (
-                          <View style={styles.emptySearch}>
-                            <ThemedText style={styles.emptySearchText}>
-                              {userSearchTerm.length < 2 ? 'Type at least 2 characters to search' : 'No users found'}
-                            </ThemedText>
-                          </View>
-                        );
-                      }
-
-                      return displayList.map((user) => {
-                        const isAlreadyMember = activeGroup.members.some(m => m.id === user.id);
-                        const isInvitedInSession = invitedIds.has(user.id);
-                        const isInactive = isAlreadyMember || isInvitedInSession;
-                        const isInviting = invitingUserId === user.id;
-
-                        return (
-                          <View key={user.id} style={[styles.searchResultItem, { borderBottomColor: isDark ? '#2C2C2E' : '#F9F9F9' }]}>
-                            {user.avatarUrl ? (
-                              <Image source={{ uri: user.avatarUrl }} style={{ width: 44, height: 44, borderRadius: 14 }} />
-                            ) : (
-                              <View style={[styles.searchAvatar, { backgroundColor: user.avatarColor || '#007AFF' }]}>
-                                <ThemedText style={styles.searchAvatarText}>{user.name.charAt(0)}</ThemedText>
-                              </View>
-                            )}
-                            <View style={{ flex: 1, marginLeft: 12 }}>
-                              <ThemedText style={styles.searchResultName}>{user.name}</ThemedText>
-                              <ThemedText style={styles.searchResultId}>@{user.id}</ThemedText>
-                            </View>
-                            <TouchableOpacity
-                              style={[
-                                styles.inviteSmallBtn,
-                                { backgroundColor: isInactive ? '#34C759' : '#007AFF', opacity: isInactive ? 0.8 : 1 }
-                              ]}
-                              onPress={() => !isInactive && !isInviting && sendInvite(user)}
-                              disabled={isInactive || isInviting}
-                            >
-                              {isInviting ? (
-                                <ActivityIndicator size="small" color="#FFF" />
-                              ) : (
-                                <ThemedText style={styles.inviteSmallBtnText}>
-                                  {isAlreadyMember ? 'Member' : isInvitedInSession ? 'Invited' : 'Invite'}
-                                </ThemedText>
-                              )}
-                            </TouchableOpacity>
-                          </View>
-                        );
-                      });
-                    })()}
-                  </View>
-                )}
-              </ScrollView>
-            </View>
-          </KeyboardAvoidingView>
-        </View>
-      </Modal >
-
-      {/* GROUP INFO MODAL (WhatsApp Style) */}
-      < Modal animationType="slide" transparent={true} visible={isGroupInfoVisible} >
-        <View style={styles.modalOverlay}>
-          <View style={[styles.modalContent, { backgroundColor: isDark ? '#1C1C1E' : '#FFFFFF', height: height * 0.9 }]}>
-            <View style={styles.modalHeader}>
-              <ThemedText style={styles.modalTitle}>Group Info</ThemedText>
-              <TouchableOpacity onPress={() => setIsGroupInfoVisible(false)}>
-                <IconSymbol name="plus" size={24} color={isDark ? '#555' : '#AAA'} style={{ transform: [{ rotate: '45deg' }] }} />
-              </TouchableOpacity>
-            </View>
-
-            <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={{ paddingBottom: 40 }}>
-              {/* Header Info */}
-              <View style={{ alignItems: 'center', marginBottom: 30 }}>
-                <TouchableOpacity onPress={handlePickGroupIcon} style={styles.avatarWrapper}>
-                  <View style={[styles.avatarMain, { backgroundColor: Colors[isDark ? 'dark' : 'light'].surface, elevation: 4, shadowColor: '#000', shadowOffset: { width: 0, height: 4 }, shadowOpacity: 0.1, shadowRadius: 8 }]}>
-                    {isUploadingGroupIcon ? (
-                      <ActivityIndicator color={Colors[isDark ? 'dark' : 'light'].primary} />
-                    ) : activeGroup.groupIconUrl ? (
-                      <Image source={{ uri: activeGroup.groupIconUrl }} style={styles.avatarImage} />
-                    ) : (
-                      <ThemedText style={[styles.avatarLetter, { color: Colors[isDark ? 'dark' : 'light'].primary }]}>
-                        {activeGroup.name.charAt(0).toUpperCase()}
-                      </ThemedText>
-                    )}
-                  </View>
-                  <View style={[styles.editBadge, { backgroundColor: Colors[isDark ? 'dark' : 'light'].primary }]}>
-                    <IconSymbol name="camera.fill" size={14} color="#FFF" />
-                  </View>
-                </TouchableOpacity>
-              </View>
-
-              {activeGroup.createdBy === currentUser?.id ? (
-                <View style={[styles.menuBlock, { backgroundColor: Colors[isDark ? 'dark' : 'light'].surface, padding: 20, marginBottom: 25 }]}>
-                  <ThemedText style={styles.inputLabel}>GROUP DETAILS</ThemedText>
-                  <View style={styles.inputWrapper}>
-                    <TextInput
-                      style={[styles.onboardingInput, { color: isDark ? '#fff' : '#000', borderColor: isDark ? '#3A3A3C' : '#F2F2F7', backgroundColor: isDark ? '#000' : '#F8F9FA' }]}
-                      placeholder="Group Name"
-                      value={editGroupName}
-                      onChangeText={setEditGroupName}
-                    />
-                  </View>
-
-                  <View style={[styles.inputWrapper, { marginTop: 15 }]}>
-                    <TextInput
-                      style={[styles.onboardingInput, { color: isDark ? '#fff' : '#000', borderColor: isDark ? '#3A3A3C' : '#F2F2F7', backgroundColor: isDark ? '#000' : '#F8F9FA', height: 80, textAlignVertical: 'top', paddingTop: 12 }]}
-                      placeholder="Add group description..."
-                      value={editGroupDescription}
-                      onChangeText={setEditGroupDescription}
-                      multiline
-                    />
-                  </View>
-
-                  <View style={[styles.settingsItem, { marginTop: 10, paddingVertical: 15 }]}>
-                    <View style={{ flex: 1 }}>
-                      <ThemedText style={{ fontWeight: '700', fontSize: 15 }}>Members can invite</ThemedText>
-                      <ThemedText style={{ fontSize: 12, opacity: 0.5 }}>Allow others to add members</ThemedText>
-                    </View>
-                    <TouchableOpacity
-                      onPress={() => setCanMembersInvite(!canMembersInvite)}
-                      style={[styles.toggleSwitch, { backgroundColor: canMembersInvite ? '#34C759' : '#8E8E93' }]}
-                    >
-                      <View style={[styles.switchKnob, { marginLeft: canMembersInvite ? 20 : 2 }]} />
-                    </TouchableOpacity>
-                  </View>
-
-                  <TouchableOpacity
-                    style={[styles.onboardingButton, { marginTop: 10, borderRadius: 16 }, isUpdatingGroup && { opacity: 0.7 }]}
-                    onPress={handleEditGroup}
-                    disabled={isUpdatingGroup}
-                  >
-                    {isUpdatingGroup ? (
-                      <ActivityIndicator color="#FFF" size="small" />
-                    ) : (
-                      <ThemedText style={styles.onboardingButtonText}>Update Group Info</ThemedText>
-                    )}
-                  </TouchableOpacity>
-                </View>
-              ) : (
-                <View style={{ marginBottom: 30, alignItems: 'center' }}>
-                  <ThemedText style={{ fontSize: 28, fontWeight: '900', letterSpacing: -0.5 }}>{activeGroup.name}</ThemedText>
-                  <ThemedText style={{ marginTop: 8, opacity: 0.6, textAlign: 'center', paddingHorizontal: 40, fontSize: 15, lineHeight: 22 }}>
-                    {activeGroup.description || 'Seamlessly splitting bills with the crew.'}
-                  </ThemedText>
-                </View>
-              )}
-
-              <View style={{ paddingHorizontal: 5 }}>
-                <ThemedText style={styles.sectionHeading}>Members ({activeGroup.members.length})</ThemedText>
-                <View style={[styles.menuBlock, { backgroundColor: Colors[isDark ? 'dark' : 'light'].surface }]}>
-                  {activeGroup.members.map((member, index) => (
-                    <View key={member.id} style={[styles.settingsRow, index < activeGroup.members.length - 1 && { borderBottomWidth: 1, borderBottomColor: isDark ? '#2C2C2E' : '#F2F2F7' }]}>
-                      <UserAvatar userId={member.id} name={member.name} size={44} radius={18} />
-                      <View style={{ flex: 1, marginLeft: 15 }}>
-                        <ThemedText style={{ fontWeight: '700', fontSize: 16 }}>{member.name}</ThemedText>
-                        <ThemedText style={{ fontSize: 12, opacity: 0.4, fontWeight: '600' }}>
-                          {member.id === activeGroup.createdBy ? 'GROUP CREATOR' : 'MEMBER'}
-                        </ThemedText>
-                      </View>
-                      {activeGroup.createdBy === currentUser?.id && member.id !== currentUser?.id && (
-                        <TouchableOpacity onPress={() => handleRemoveMember(member.id)} style={[styles.iconSquare, { backgroundColor: '#FF3B3015' }]}>
-                          <IconSymbol name="plus" size={18} color="#FF3B30" style={{ transform: [{ rotate: '45deg' }] }} />
-                        </TouchableOpacity>
-                      )}
-                    </View>
-                  ))}
-                </View>
-              </View>
-
-              {!isExited && (
-                <View style={{ marginTop: 35, paddingHorizontal: 5 }}>
-                  <ThemedText style={[styles.sectionHeading, { color: '#FF3B30' }]}>Danger Zone</ThemedText>
-                  <View style={[styles.menuBlock, { backgroundColor: Colors[isDark ? 'dark' : 'light'].surface }]}>
-                    <TouchableOpacity
-                      style={styles.settingsRow}
-                      onPress={handleExitGroupPress}
-                    >
-                      <View style={[styles.iconSquare, { backgroundColor: '#FF3B3015' }]}>
-                        <IconSymbol name="rectangle.portrait.and.arrow.right.fill" size={18} color="#FF3B30" />
-                      </View>
-                      <ThemedText style={{ flex: 1, fontWeight: '700', color: '#FF3B30' }}>Leave this Group</ThemedText>
-                    </TouchableOpacity>
-                  </View>
-                </View>
-              )}
-
-            </ScrollView>
           </View>
-        </View>
-      </Modal >
-
-      {/* TRANSFER ADMIN MODAL */}
-      < Modal animationType="slide" transparent={true} visible={isTransferAdminModalVisible} >
-        <View style={styles.modalOverlay}>
-          <View style={[styles.modalContent, { backgroundColor: isDark ? '#1C1C1E' : '#FFFFFF', height: height * 0.7 }]}>
-            <View style={styles.modalHeader}>
-              <ThemedText style={styles.modalTitle}>New Admin</ThemedText>
-              <TouchableOpacity onPress={() => setIsTransferAdminModalVisible(false)}>
-                <IconSymbol name="plus" size={24} color={isDark ? '#555' : '#AAA'} style={{ transform: [{ rotate: '45deg' }] }} />
-              </TouchableOpacity>
-            </View>
-
-            <ThemedText style={{ fontSize: 15, opacity: 0.6, marginBottom: 20 }}>
-              As the creator, you must transfer administrative power to another member before leaving.
-            </ThemedText>
-
-            <ScrollView showsVerticalScrollIndicator={false}>
-              <View style={[styles.menuBlock, { backgroundColor: isDark ? '#000' : '#F8F9FA' }]}>
-                {activeGroup?.members.filter(m => m.id !== currentUser?.id).map((member, index, arr) => (
-                  <TouchableOpacity
-                    key={member.id}
-                    onPress={() => setSelectedNewAdminId(member.id)}
-                    style={[
-                      styles.settingsRow,
-                      index < arr.length - 1 && { borderBottomWidth: 1, borderBottomColor: isDark ? '#2C2C2E' : '#F2F2F7' }
-                    ]}
-                  >
-                    <UserAvatar userId={member.id} name={member.name} size={40} radius={14} />
-                    <ThemedText style={{ flex: 1, marginLeft: 15, fontWeight: '700', fontSize: 16 }}>{member.name}</ThemedText>
-                    <View style={[styles.selectionCircle, selectedNewAdminId === member.id && styles.selectionCircleActive]}>
-                      {selectedNewAdminId === member.id && <View style={styles.selectionInner} />}
-                    </View>
-                  </TouchableOpacity>
-                ))}
-              </View>
-
-              <TouchableOpacity
-                style={[styles.onboardingButton, { marginTop: 20, backgroundColor: selectedNewAdminId ? '#0066FF' : '#8E8E93' }, isExitingGroup && { opacity: 0.7 }]}
-                onPress={() => performExit(selectedNewAdminId || undefined)}
-                disabled={!selectedNewAdminId || isExitingGroup}
-              >
-                {isExitingGroup ? (
-                  <ActivityIndicator color="#FFF" size="small" />
-                ) : (
-                  <ThemedText style={styles.onboardingButtonText}>Transfer and Exit</ThemedText>
-                )}
-              </TouchableOpacity>
-
-              <TouchableOpacity
-                style={{ alignSelf: 'center', marginTop: 20, padding: 10 }}
-                onPress={() => performExit()}
-              >
-                <ThemedText style={{ color: '#0066FF', fontWeight: '800' }}>Skip / Auto-pick First Member</ThemedText>
-              </TouchableOpacity>
-            </ScrollView>
-          </View>
-        </View>
-      </Modal >
-    </SafeAreaView >
+        </Modal >
+      </KeyboardAvoidingView>
+    </SafeAreaView>
   );
 }
 
@@ -2334,7 +2599,7 @@ const styles = StyleSheet.create({
   },
   expenseIcon: { width: 48, height: 48, borderRadius: 14, justifyContent: 'center', alignItems: 'center' },
   expenseSubject: { fontSize: 17, fontWeight: '700' },
-  expenseInfo: { fontSize: 13, opacity: 0.5, marginTop: 2, fontWeight: '500' },
+  expenseInfo: { fontSize: 13, marginTop: 2, fontWeight: '600' },
   expenseAmount: { fontSize: 18, fontWeight: '800' },
 
   // Others

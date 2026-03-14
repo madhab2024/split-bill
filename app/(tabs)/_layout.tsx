@@ -1,6 +1,7 @@
-import React, { useRef, useState } from 'react';
+import React, { useRef, useState, useEffect } from 'react';
 import {
   Animated,
+  BackHandler,
   Dimensions,
   PanResponder,
   View,
@@ -57,6 +58,20 @@ export default function TabLayout() {
       friction: 11,
     }).start();
   };
+
+  // Fix #4 & #5: Android hardware back button support
+  useEffect(() => {
+    const handler = BackHandler.addEventListener('hardwareBackPress', () => {
+      if (currentIndexRef.current > 0) {
+        // Go to previous tab (LIFO stack behaviour)
+        snapTo(currentIndexRef.current - 1);
+        return true; // consumed — don't exit app
+      }
+      // On tab 0 (Split/home): allow system to handle (minimize / exit)
+      return false;
+    });
+    return () => handler.remove();
+  }, []);
 
   const panResponder = useRef(
     PanResponder.create({

@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import {
     StyleSheet,
     View,
@@ -10,9 +10,19 @@ import {
     ActivityIndicator,
     Alert,
     Platform,
-    KeyboardAvoidingView
+    KeyboardAvoidingView,
+    LayoutAnimation,
+    UIManager,
+    AppState,
+    AppStateStatus
 } from 'react-native';
+
+// Enable LayoutAnimation on Android
+if (Platform.OS === 'android' && UIManager.setLayoutAnimationEnabledExperimental) {
+    UIManager.setLayoutAnimationEnabledExperimental(true);
+}
 import { SafeAreaView } from 'react-native-safe-area-context';
+import { AnimatedExpandable } from '@/components/ui/animated-expandable';
 import { IconSymbol } from '@/components/ui/icon-symbol';
 import { ThemedText } from '@/components/themed-text';
 import { ThemedView } from '@/components/themed-view';
@@ -54,19 +64,51 @@ export default function trackerScreen() {
 
     // Month Filtering
     const [selectedMonth, setSelectedMonth] = useState(new Date().getMonth());
-    const [selectedYear, setSelectedYear] = useState(new Date().getFullYear());
+    const [selectedYear] = useState(new Date().getFullYear());
+    // Issue #4: show all month data or just today + last transaction day
+    const [showAllMonth, setShowAllMonth] = useState(false);
+    // Issue #3: track which grouped card is expanded
+    const [expandedTrackerKey, setExpandedTrackerKey] = useState<string | null>(null);
+
+    // Used to force re-subscribe when app comes back from background
+    const [listenerKey, setListenerKey] = useState(0);
+    const appStateRef = useRef(AppState.currentState);
+
+    // Re-subscribe to Firestore when app comes back to foreground
+    useEffect(() => {
+        const handleAppStateChange = (nextState: AppStateStatus) => {
+            if (
+                appStateRef.current.match(/inactive|background/) &&
+                nextState === 'active'
+            ) {
+                // App came back to foreground — force listener re-subscription
+                setListenerKey(k => k + 1);
+            }
+            appStateRef.current = nextState;
+        };
+
+        const sub = AppState.addEventListener('change', handleAppStateChange);
+        return () => sub.remove();
+    }, []);
 
     useEffect(() => {
         if (!user) return;
 
         setIsLoading(true);
-        const unsubscribe = personalExpenseService.subscribeToUserExpenses(user.id, (fetched) => {
-            setExpenses(fetched);
-            setIsLoading(false);
-        });
+        const unsubscribe = personalExpenseService.subscribeToUserExpenses(
+            user.id,
+            (fetched) => {
+                setExpenses(fetched);
+                setIsLoading(false);
+            },
+            () => {
+                // On error, stop the spinner so the UI doesn't hang
+                setIsLoading(false);
+            }
+        );
 
         return () => unsubscribe();
-    }, [user]);
+    }, [user, listenerKey]);
 
     const filteredExpenses = useMemo(() => {
         return expenses.filter(exp => {
@@ -228,15 +270,29 @@ export default function trackerScreen() {
             <View style={[styles.header, { backgroundColor: isDark ? '#0A0F1F' : '#F0F2F5' }]}>
                 <View>
                     <ThemedText style={[styles.title, { color: isDark ? '#FFF' : '#0A0F1F' }]}>Expense Tracker</ThemedText>
-                    <TouchableOpacity style={styles.monthSelector} onPress={() => {
-                        // In a real app, show a month picker. For now, just a simple cycle or leave as is.
-                        Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-                    }}>
-                        <ThemedText style={styles.monthText}>{months[selectedMonth]} {selectedYear}</ThemedText>
-                        <IconSymbol name="chevron.down" size={14} color={isDark ? '#AAA' : '#888'} />
-                    </TouchableOpacity>
+                    {/* Issue #5: horizontal month chip picker */}
+                    <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ marginTop: 8 }} contentContainerStyle={{ gap: 8 }}>
+                        {months.map((m, idx) => (
+                            <TouchableOpacity
+                                key={m}
+                                onPress={() => {
+                                    setSelectedMonth(idx);
+                                    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+                                }}
+                                style={[
+                                    styles.monthChip,
+                                    { backgroundColor: selectedMonth === idx ? '#007AFF' : (isDark ? '#2C2C2E' : '#F2F2F7') }
+                                ]}
+                            >
+                                <ThemedText style={[styles.monthChipText, { color: selectedMonth === idx ? '#FFF' : (isDark ? '#AAA' : '#555') }]}>
+                                    {m.substring(0, 3)}
+                                </ThemedText>
+                            </TouchableOpacity>
+                        ))}
+                    </ScrollView>
                 </View>
             </View>
+
 
             <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={styles.scrollContent}>
 
@@ -267,58 +323,166 @@ export default function trackerScreen() {
                     <View style={[styles.balanceIndicator, { backgroundColor: stats.balance >= 0 ? '#34C759' : '#FF3B30' }]} />
                 </ThemedView>
 
-                {/* Transactions List */}
+                {/* Issue #4 View All toggle */}
                 <View style={styles.transactionsHeader}>
                     <ThemedText style={styles.sectionTitle}>Transactions</ThemedText>
-                    <TouchableOpacity>
-                        <ThemedText style={styles.viewAllText}>View All</ThemedText>
+                    <TouchableOpacity onPress={() => setShowAllMonth(v => !v)}>
+                        <ThemedText style={[styles.viewAllText, { color: showAllMonth ? '#FF9500' : '#007AFF' }]}>
+                            {showAllMonth ? 'Show Less' : 'View All'}
+                        </ThemedText>
                     </TouchableOpacity>
                 </View>
 
-                {filteredExpenses.length === 0 ? (
-                    <View style={styles.emptyContainer}>
-                        <IconSymbol name="scroll.fill" size={48} color={isDark ? '#2C2C2E' : '#E5E5E7'} />
-                        <ThemedText style={styles.emptyText}>No transactions this month</ThemedText>
-                    </View>
-                ) : (
-                    groupedExpenses.map(([dateTitle, dayExpenses]) => (
+                {(() => {
+                    // Issue #4: default = show only today + last transaction date; 'View All' shows full month
+                    const today = new Date();
+                    const todayStr = today.toDateString();
+
+                    // Find the most recent date that is NOT today
+                    const pastDates = [...new Set(
+                        filteredExpenses
+                            .map(e => e.date?.toDate())
+                            .filter(d => d && d.toDateString() !== todayStr)
+                            .map(d => d!.toDateString())
+                    )].sort((a, b) => new Date(b).getTime() - new Date(a).getTime());
+                    const lastDayStr = pastDates[0] || null;
+
+                    // Issue #3: group by subject (strip trailing suffixes) to merge split cards
+                    const trackerGroups: Record<string, {
+                        key: string; subject: string; type: 'SPEND' | 'GET';
+                        totalAmount: number; rows: typeof filteredExpenses;
+                    }> = {};
+
+                    const visibleExpenses = showAllMonth
+                        ? filteredExpenses
+                        : filteredExpenses.filter(e => {
+                            const d = e.date?.toDate();
+                            if (!d) return false;
+                            const ds = d.toDateString();
+                            return ds === todayStr || ds === lastDayStr;
+                        });
+
+                    visibleExpenses.forEach(exp => {
+                        // Clean subject: strip (X%) or "Split All" suffixes for grouping
+                        const cleanSubject = exp.subject
+                            .replace(/\s*\([^)]*%\)/g, '')
+                            .replace('Split All', '')
+                            .replace('Lent for:', '')
+                            .replace('My share:', '')
+                            .trim() || exp.subject;
+
+                        const dateKey = exp.date?.toDate().toDateString() || 'unknown';
+                        const key = `${cleanSubject}__${exp.type}__${dateKey}`;
+
+                        if (!trackerGroups[key]) {
+                            trackerGroups[key] = { key, subject: cleanSubject, type: exp.type, totalAmount: 0, rows: [] };
+                        }
+                        trackerGroups[key].totalAmount += exp.amount;
+                        trackerGroups[key].rows.push(exp);
+                    });
+
+                    const sortedTrackerGroups = Object.values(trackerGroups).sort((a, b) => {
+                        const tA = a.rows[0]?.date?.toMillis() || 0;
+                        const tB = b.rows[0]?.date?.toMillis() || 0;
+                        return tB - tA;
+                    });
+
+                    // Group by date label
+                    const byDate: Record<string, typeof sortedTrackerGroups> = {};
+                    sortedTrackerGroups.forEach(tg => {
+                        const d = tg.rows[0]?.date?.toDate();
+                        if (!d) return;
+                        const label = d.toLocaleDateString('en-US', { day: '2-digit', month: 'short', year: 'numeric' });
+                        if (!byDate[label]) byDate[label] = [];
+                        byDate[label].push(tg);
+                    });
+
+                    if (sortedTrackerGroups.length === 0) {
+                        return (
+                            <View style={styles.emptyContainer}>
+                                <IconSymbol name="scroll.fill" size={48} color={isDark ? '#2C2C2E' : '#E5E5E7'} />
+                                <ThemedText style={styles.emptyText}>
+                                    {showAllMonth ? 'No transactions this month' : 'No recent transactions'}
+                                </ThemedText>
+                            </View>
+                        );
+                    }
+
+                    return Object.entries(byDate).map(([dateTitle, dayGroups]) => (
                         <View key={dateTitle}>
                             <View style={styles.dateLabelContainer}>
                                 <ThemedText style={styles.dateLabel}>{dateTitle}</ThemedText>
                             </View>
-                            {dayExpenses.map((expense) => (
-                                <TouchableOpacity
-                                    key={expense.id}
-                                    style={[styles.transactionItem, { backgroundColor: isDark ? '#1C1C1E' : '#FFF' }]}
-                                    onLongPress={() => handleDelete(expense.id)}
-                                >
-                                    <View style={[styles.transIcon, { backgroundColor: expense.type === 'GET' ? '#34C75915' : '#FF3B3015' }]}>
-                                        <IconSymbol
-                                            name={expense.type === 'GET' ? 'plus.circle.fill' : 'minus.circle.fill'}
-                                            size={20}
-                                            color={expense.type === 'GET' ? '#34C759' : '#FF3B30'}
-                                        />
-                                    </View>
-                                    <View style={styles.transDetails}>
-                                        <ThemedText style={styles.transSubject}>{expense.subject}</ThemedText>
-                                        <ThemedText style={styles.transDate}>
-                                            {expense.date?.toDate().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: true })}
-                                        </ThemedText>
-                                    </View>
-                                    <ThemedText style={[styles.transAmount, { color: expense.type === 'GET' ? '#34C759' : isDark ? '#FFF' : '#000' }]}>
-                                        {expense.type === 'GET' ? '+' : '-'}₹{expense.amount.toFixed(0)}
-                                    </ThemedText>
-                                </TouchableOpacity>
-                            ))}
+                            {dayGroups.map((tg) => {
+                                const isExpanded = expandedTrackerKey === tg.key;
+                                const isMulti = tg.rows.length > 1;
+
+                                return (
+                                    <TouchableOpacity
+                                        key={tg.key}
+                                        style={[styles.transactionItem, { backgroundColor: isDark ? '#1C1C1E' : '#FFF', flexDirection: 'column', alignItems: 'stretch', padding: 0, overflow: 'hidden' }]}
+                                        onPress={() => {
+                                            setExpandedTrackerKey(isExpanded ? null : tg.key);
+                                        }}
+                                        onLongPress={() => tg.rows.length === 1 && handleDelete(tg.rows[0].id)}
+                                        activeOpacity={0.85}
+                                    >
+                                        {/* Summary row */}
+                                        <View style={{ flexDirection: 'row', alignItems: 'center', padding: 15 }}>
+                                            <View style={[styles.transIcon, { backgroundColor: tg.type === 'GET' ? '#34C75915' : '#FF3B3015' }]}>
+                                                <IconSymbol
+                                                    name={tg.type === 'GET' ? 'plus.circle.fill' : 'minus.circle.fill'}
+                                                    size={20}
+                                                    color={tg.type === 'GET' ? '#34C759' : '#FF3B30'}
+                                                />
+                                            </View>
+                                            <View style={[styles.transDetails, { marginLeft: 12 }]}>
+                                                <ThemedText style={styles.transSubject}>{tg.subject}</ThemedText>
+                                                <ThemedText style={styles.transDate}>
+                                                    {isMulti ? `${tg.rows.length} entries` : tg.rows[0]?.date?.toDate().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: true })}
+                                                </ThemedText>
+                                            </View>
+                                            <ThemedText style={[styles.transAmount, { color: tg.type === 'GET' ? '#34C759' : isDark ? '#FFF' : '#000' }]}>
+                                                {tg.type === 'GET' ? '+' : '-'}₹{tg.totalAmount.toFixed(0)}
+                                            </ThemedText>
+                                            {isMulti && (
+                                                <IconSymbol
+                                                    name={isExpanded ? 'chevron.up' : 'chevron.down'}
+                                                    size={13}
+                                                    color={isDark ? '#555' : '#BBB'}
+                                                    style={{ marginLeft: 8 }}
+                                                />
+                                            )}
+                                        </View>
+
+                                        {/* Expanded rows */}
+                                        <AnimatedExpandable expanded={isExpanded && isMulti} duration={350}>
+                                            <View style={{ borderTopWidth: 1, borderTopColor: isDark ? '#2C2C2E' : '#F2F2F7', paddingHorizontal: 16, paddingBottom: 12 }}>
+                                                {tg.rows.map((row, ri) => (
+                                                    <View key={row.id} style={{ flexDirection: 'row', alignItems: 'center', paddingVertical: 9, borderBottomWidth: ri < tg.rows.length - 1 ? 0.5 : 0, borderBottomColor: isDark ? '#2C2C2E' : '#F2F2F7' }}>
+                                                        <ThemedText style={{ flex: 1, fontSize: 13, fontWeight: '600', opacity: 0.7 }}>{row.subject}</ThemedText>
+                                                        <ThemedText style={{ fontWeight: '800', fontSize: 14, color: row.type === 'GET' ? '#34C759' : isDark ? '#FFF' : '#000' }}>
+                                                            {row.type === 'GET' ? '+' : '-'}₹{row.amount.toFixed(0)}
+                                                        </ThemedText>
+                                                        <TouchableOpacity onPress={() => handleDelete(row.id)} style={{ marginLeft: 12 }}>
+                                                            <IconSymbol name="trash.fill" size={14} color="#FF3B30" />
+                                                        </TouchableOpacity>
+                                                    </View>
+                                                ))}
+                                            </View>
+                                        </AnimatedExpandable>
+                                    </TouchableOpacity>
+                                );
+                            })}
                         </View>
-                    ))
-                )}
+                    ));
+                })()}
             </ScrollView>
 
             {/* Add Transaction Modal */}
             <Modal visible={isModalVisible} animationType="slide" transparent={true}>
                 <View style={styles.modalOverlay}>
-                    <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : undefined} style={styles.modalKeyView}>
+                    <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : 'height'} style={styles.modalKeyView}>
                         <ThemedView style={[styles.modalContent, { backgroundColor: isDark ? '#1C1C1E' : '#FFF' }]}>
                             <View style={styles.modalHeader}>
                                 <ThemedText style={styles.modalTitle}>New Transaction</ThemedText>

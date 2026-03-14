@@ -6,6 +6,7 @@ import {
     TouchableOpacity,
     Alert,
     ActivityIndicator,
+    BackHandler,
     Platform,
     Image
 } from 'react-native';
@@ -20,6 +21,7 @@ import { UserSchema, HelpMessageSchema } from '@/services/schema';
 import * as Haptics from 'expo-haptics';
 import { useColorScheme } from '@/hooks/use-color-scheme';
 import { useToast } from '@/components/ui/toast';
+import { useAuth } from '@/context/AuthContext';
 
 const ADMIN_ID = 'admin_21';
 
@@ -33,20 +35,11 @@ export default function AdminScreen() {
     const colorScheme = useColorScheme();
     const isDark = colorScheme === 'dark';
     const { showToast } = useToast();
+    const { user: currentUser, isLoading: isAuthLoading } = useAuth();
 
+    // Check access once auth context has finished loading
     useEffect(() => {
-        checkAccess();
-    }, []);
-
-    useEffect(() => {
-        if (isAuthorized && activeTab === 'help') {
-            const unsubscribe = helpService.subscribeToMessages(setMessages);
-            return () => unsubscribe();
-        }
-    }, [isAuthorized, activeTab]);
-
-    const checkAccess = async () => {
-        const currentUser = await authService.getUser();
+        if (isAuthLoading) return; // wait for auth to resolve
         if (currentUser?.id === ADMIN_ID) {
             setIsAuthorized(true);
             loadUsers();
@@ -56,7 +49,23 @@ export default function AdminScreen() {
             showToast('Access Denied', 'error');
             router.replace('/');
         }
-    };
+    }, [isAuthLoading, currentUser]);
+
+    useEffect(() => {
+        if (isAuthorized && activeTab === 'help') {
+            const unsubscribe = helpService.subscribeToMessages(setMessages);
+            return () => unsubscribe();
+        }
+    }, [isAuthorized, activeTab]);
+
+    // Fix #5: hardware back button navigates back
+    useEffect(() => {
+        const handler = BackHandler.addEventListener('hardwareBackPress', () => {
+            router.back();
+            return true;
+        });
+        return () => handler.remove();
+    }, []);
 
     const loadUsers = async () => {
         try {
